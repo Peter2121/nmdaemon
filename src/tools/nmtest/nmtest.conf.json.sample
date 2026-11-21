@@ -1,0 +1,6 @@
+{
+    "wireless_interface": "auto",
+    "wlan_ssid": "testnet",
+    "wlan_psk": "testpassword",
+    "ethernet_interface": "auto"
+}

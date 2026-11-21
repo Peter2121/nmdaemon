@@ -1,0 +1,5 @@
+nmtest.conf.json
+nmdaemon-test.conf
+rc.conf
+resolv.conf
+*.sock
