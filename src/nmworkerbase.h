@@ -68,6 +68,20 @@ private:
     std::thread thread_;
 };
 
+// Serializes every worker->execCmd() call the dispatcher makes (see
+// NmDaemon::dispatcher(), which holds this for the whole duration of a
+// command) against every PfRouteMonitor callback on every worker. Without
+// this, a kernel-sourced notification's background thread can run fully
+// concurrently with an in-flight command - even one on a completely
+// different worker/scope - and both end up calling into the same shared,
+// non-reentrant code (Tool::getIfInfoJson() building Interface/AddressGroup
+// objects, in particular) with no synchronization at all between them.
+// Found this the hard way: a real SIGSEGV in nmdaemon during an MTU_SET,
+// caused by exactly this race with the new INTERFACE-scope monitor thread.
+// A plain global rather than a NmWorkerBase member because NmDaemon (which
+// is not a NmWorkerBase) needs to lock it too.
+extern std::mutex g_dispatch_mutex;
+
 class NmWorkerBase
 {
 protected:

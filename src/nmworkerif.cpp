@@ -11,6 +11,9 @@ extern char **environ;
 NmWorkerIf::NmWorkerIf() :
     routeMonitor("INTERFACE", [this](const char* buf, size_t n)
     {
+        // Serializes against NmDaemon::dispatcher()'s own worker->execCmd()
+        // call - see g_dispatch_mutex's comment in nmworkerbase.h.
+        std::lock_guard<std::mutex> lk(g_dispatch_mutex);
         if(!hasSubscribers())
             return;
         NmCmd cmd;

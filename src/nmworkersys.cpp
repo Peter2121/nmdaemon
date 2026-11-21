@@ -6,6 +6,9 @@
 NmWorkerSys::NmWorkerSys() :
     routeMonitor("SYSTEM", [this](const char* buf, size_t n)
     {
+        // Serializes against NmDaemon::dispatcher()'s own worker->execCmd()
+        // call - see g_dispatch_mutex's comment in nmworkerbase.h.
+        std::lock_guard<std::mutex> lk(g_dispatch_mutex);
         if(!hasSubscribers())
             return;
         NmCmd cmd;
@@ -345,8 +348,10 @@ json NmWorkerSys::execCmdIfDisable(NmCommandData* pcmd) {
     // notification that the interface itself was successfully disabled.
     if(wasUp)
         publishEvent(NmCmd::IF_DISABLE, cmd_json[JSON_PARAM_DATA]);
-    //json NmWorkerRoute::execCmdDefRouteGet(NmCommandData*)
-    auto route_worker = std::make_unique<NmWorkerRoute>();
+    // startMonitor=false: this instance only borrows execCmdDefRouteGet/
+    // execCmdDefRouteDel and must not start a PfRouteMonitor - see the
+    // constructor's own comment in nmworkerroute.h.
+    auto route_worker = std::make_unique<NmWorkerRoute>(false);
     auto default_route = route_worker->execCmdDefRouteGet(nullptr);
     if(default_route != JSON_RESULT_ERR) {
         try {

@@ -17,6 +17,8 @@
 //#define LIBASYNC_STATIC
 #include "async++.h"
 
+std::mutex g_dispatch_mutex;
+
 PfRouteMonitor::PfRouteMonitor(std::string label, MessageHandler handler) :
     label_(std::move(label)), handler_(std::move(handler))
 {

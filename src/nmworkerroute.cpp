@@ -13,17 +13,24 @@
 */
 #define NEXT_SA(ap) ap = (struct sockaddr *) ((caddr_t) ap + (ap->sa_len ? ROUNDUP(ap->sa_len, sizeof (u_long)) : sizeof(u_long)))
 
-NmWorkerRoute::NmWorkerRoute() :
-    routeMonitor("ROUTE", [this](const char* buf, size_t n)
+NmWorkerRoute::NmWorkerRoute(bool startMonitor)
+{
+    if(!startMonitor)
+        return;
+
+    routeMonitor.emplace("ROUTE", [this](const char* buf, size_t n)
     {
+        // Serializes against NmDaemon::dispatcher()'s own worker->execCmd()
+        // call - see g_dispatch_mutex's comment in nmworkerbase.h.
+        std::lock_guard<std::mutex> lk(g_dispatch_mutex);
         if(!hasSubscribers())
             return;
         NmCmd cmd;
         json data;
         if(decodeRouteEvent(buf, n, cmd, data))
             publishEvent(cmd, data);
-    })
-{ }
+    });
+}
 
 NmWorkerRoute::~NmWorkerRoute()
 { }

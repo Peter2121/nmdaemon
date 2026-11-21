@@ -138,6 +138,12 @@ void NmDaemon::dispatcher(sockpp::unix_socket sockout)
                     if(worker->getScope() == request->getCommand().scope)
                     {
                         std::lock_guard<std::mutex> lk(work_access);
+                        // Also held by every worker's PfRouteMonitor callback -
+                        // without this, a kernel-sourced notification's
+                        // background thread can run concurrently with this
+                        // very call and race on shared, non-reentrant code
+                        // (see g_dispatch_mutex's own comment in nmworkerbase.h).
+                        std::lock_guard<std::mutex> lk2(g_dispatch_mutex);
                         LOG_S(INFO) << "Worker choosen: " << magic_enum::enum_name(worker->getScope());
                         jsonRes = worker->execCmd(request);
                         break;

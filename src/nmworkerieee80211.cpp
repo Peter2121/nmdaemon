@@ -26,6 +26,9 @@ namespace
 NmWorkerIeee80211::NmWorkerIeee80211() :
     routeMonitor("WIFI", [this](const char* buf, size_t n)
     {
+        // Serializes against NmDaemon::dispatcher()'s own worker->execCmd()
+        // call - see g_dispatch_mutex's comment in nmworkerbase.h.
+        std::lock_guard<std::mutex> lk(g_dispatch_mutex);
         if(!hasSubscribers())
             return;
         NmCmd cmd;

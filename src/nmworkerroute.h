@@ -13,6 +13,7 @@
 #include "interface.h"
 #include "addressgroup.h"
 #include "tool.h"
+#include <optional>
 
 typedef struct
 {
@@ -98,10 +99,19 @@ protected:
     // one with no usable destination address.
     bool decodeRouteEvent(const char* buf, size_t n, NmCmd& outCmd, json& outData);
     // Long-lived PF_ROUTE listener for ROUTE-scope kernel events, same
-    // model as NmWorkerIf's/NmWorkerSys's/NmWorkerIeee80211's own.
-    PfRouteMonitor routeMonitor;
+    // model as NmWorkerIf's/NmWorkerSys's/NmWorkerIeee80211's own. Not
+    // started when this instance is only a throwaway helper (see the
+    // startMonitor constructor parameter) - a monitor thread competing
+    // for g_dispatch_mutex while its owning NmWorkerRoute is being
+    // destroyed on the dispatcher thread itself is a deadlock, not just
+    // waste.
+    std::optional<PfRouteMonitor> routeMonitor;
 public:
-    NmWorkerRoute();
+    // startMonitor=false is for internal callers (e.g.
+    // NmWorkerSys::execCmdIfDisable) that construct a temporary
+    // NmWorkerRoute purely to reach execCmdDefRouteGet/execCmdDefRouteDel
+    // and don't need - and must not start - a live kernel-event listener.
+    explicit NmWorkerRoute(bool startMonitor = true);
     ~NmWorkerRoute();
     NmScope getScope();
     json execCmd(NmCommandData*);
