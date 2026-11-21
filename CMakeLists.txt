@@ -143,3 +143,12 @@ install(TARGETS nmdaemon DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS "rc.d/nmdaemon" DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/rc.d)
 install(FILES "doc/nmdaemon.conf.sample" DESTINATION ${CMAKE_INSTALL_SYSCONFDIR})
 install(FILES "doc/commands.md" "doc/commands.txt" DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/nmdaemon)
+
+# Only header actually installed: the JSON field-name constants, so other
+# tools (e.g. src/tools/nmtest) can talk to nmdaemon's own wire protocol
+# without duplicating these as string literals. Kept at the same path
+# relative to its own directory as in-tree (src/nmjsonconst.h + src/json/
+# json.hpp) so its own "json/json.hpp" include resolves identically in
+# both an in-tree build and an installed one.
+install(FILES "src/nmjsonconst.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nmdaemon)
+install(FILES "src/json/json.hpp" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nmdaemon/json)
