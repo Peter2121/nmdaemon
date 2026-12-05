@@ -16,6 +16,7 @@ const std::string JSON_PARAM_NOTFOUND = "NOT FOUND";
 const std::string JSON_PARAM_BUSY = "BUSY";
 const std::string JSON_PARAM_EXISTS = "EXISTS";
 const std::string JSON_PARAM_MEMBERS = "MEMBERS";
+const std::string JSON_PARAM_DHCP = "DHCP";
 const std::string JSON_DATA_ERR_INVALID_REQUEST = "INVALID REQUEST";
 const std::string JSON_DATA_ERR_NOT_IMPLEMENTED = "NOT IMPLEMENTED";
 const std::string JSON_DATA_ERR_INVALID_COMMAND = "INVALID COMMAND";
