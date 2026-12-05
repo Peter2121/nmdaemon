@@ -880,7 +880,7 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
         return JSON_RESULT_ERR;
     }
 
-    str_found = searchLineInBuf("id="+netid+"\n", true);
+    str_found = searchLineInBuf("id="+netid, true, true);
     if(str_found.empty())
         str_result = JSON_PARAM_ERR;
     else
@@ -935,7 +935,7 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
         if(!status_found)
             return getJsonFromBufLines(JSON_PARAM_ERR);
 
-        str_found = searchLineInBuf("id="+netid+"\n", true);
+        str_found = searchLineInBuf("id="+netid, true, true);
         if(str_found.empty())
         {
             str_result = JSON_PARAM_ERR;
@@ -1061,7 +1061,7 @@ json NmWorkerWpa::wpaSelectCmd(std::string ifname, int id)
             LOG_S(ERROR) << "wpaSelectCmd got error sending " << COMMAND_STATUS;
             return JSON_RESULT_ERR;
         }
-        str_found = searchLineInBuf("id="+netid+"\n", true);
+        str_found = searchLineInBuf("id="+netid, true, true);
         if(!str_found.empty())
         {
             str_found = searchLineInBuf(RESULT_COMPLETED, true);
@@ -1540,7 +1540,7 @@ json NmWorkerWpa::execCmdWpaAdd(NmCommandData* pcmd)
     return jret;
 }
 
-std::string NmWorkerWpa::searchLineInBuf(const std::string mask, bool at_start)
+std::string NmWorkerWpa::searchLineInBuf(const std::string mask, bool at_start, bool exact)
 {
     std::string_view chars = " \t\r\n";
     std::stringstream bufss(buf);
@@ -1551,6 +1551,16 @@ std::string NmWorkerWpa::searchLineInBuf(const std::string mask, bool at_start)
     std::string mask_stripped{mask_view};
     while(std::getline(bufss, line, '\n'))
     {
+        // D4b fix: callers that want to match e.g. "id=3" and not "id=30"
+        // need the whole line, not just a prefix/substring match - pass
+        // exact=true for that instead of relying on a trailing "\n" in
+        // mask, which gets stripped above and never did anything.
+        if(exact)
+        {
+            if(line == mask_stripped)
+                return line;
+            continue;
+        }
         std::string::size_type pos = line.find(mask_stripped);
         if(pos != std::string::npos)
         {
@@ -1753,7 +1763,7 @@ json NmWorkerWpa::execCmdWpaConnect(NmCommandData* pcmd)
     {
         if(!netid.empty())
         {
-            str_found = searchLineInBuf("id="+netid+"\n", true);
+            str_found = searchLineInBuf("id="+netid, true, true);
             if(!str_found.empty())
             {
                 LOG_S(WARNING) << "Already connected to network " << netid;
@@ -1809,8 +1819,7 @@ json NmWorkerWpa::execCmdWpaConnectAsync(NmCommandData* pcmd)
 int NmWorkerWpa::getNetId(std::string ifname, std::string ssid, std::string bssid)
 {
     int netid = -1;
-    std::string str_found = "";
-    std::string field = "";
+    int fallback_netid = -1;
 
     std::string strCmd = COMMAND_LIST;
     // D5 fix: this function returns int (-1 means "not found", per its own
@@ -1822,44 +1831,52 @@ int NmWorkerWpa::getNetId(std::string ifname, std::string ssid, std::string bssi
     if(!wpaCtrlCmd(strCmd, ifname))
         return -1;
 
-    if(!bssid.empty())
+    // D4a fix: this used to be searchLineInBuf(ssid+DELIM_FIELDS, false), a
+    // substring search over the raw LIST_NETWORKS text. That matches the
+    // first line merely CONTAINING "<value>\t" anywhere, including another
+    // network whose SSID/BSSID just happens to END with the requested
+    // value right before a tab (e.g. a search for "moto-peter" matching a
+    // row for "xmoto-peter"). Parse the table and compare the SSID/BSSID
+    // field exactly instead. wpa_supplicant can list several networks with
+    // the same SSID (duplicates created by clients); among exact matches,
+    // prefer one that isn't [DISABLED].
+    std::string field_name = !bssid.empty() ? "bssid" : "ssid";
+    std::string field_value = !bssid.empty() ? bssid : ssid;
+    if(field_value.empty())
     {
-        str_found = searchLineInBuf(bssid+DELIM_FIELDS, false);
-        if(str_found.empty())
-        {
-            LOG_S(ERROR) << "getNetId cannot find network " << bssid << " in running configuration";
-            return netid;
-        }
-    }
-    else if(!ssid.empty())
-    {
-        str_found = searchLineInBuf(ssid+DELIM_FIELDS, false);
-        if(str_found.empty())
-        {
-            LOG_S(ERROR) << "getNetId cannot find network " << ssid << " in running configuration";
-            return netid;
-        }
+        LOG_S(ERROR) << "getNetId called without SSID or BSSID";
+        return -1;
     }
 
-    std::stringstream bufss(str_found);
-    std::getline(bufss, field, DELIM_FIELDS);
-    if(!field.empty())
+    json networks = getJsonFromBufTable(JSON_PARAM_NETWORKS)[JSON_PARAM_DATA][JSON_PARAM_NETWORKS];
+    for(const auto& jnet : networks)
     {
-        try {
-            netid = std::stoi(field);
-        } catch (std::exception& e) {
-            LOG_S(ERROR) << "getNetId cannot convert NETID " << field << " to integer: " << e.what();
-        }
-
-        if( netid < 0 )
+        if(jnet.value(field_name, std::string("")) != field_value)
+            continue;
+        int id = -1;
+        try
         {
-            LOG_S(ERROR) << "getNetId received incorrect data from wpa daemon - cannot find network ID in: " << str_found;
+            id = std::stoi(jnet.value("network id", std::string("-1")));
+        }
+        catch (std::exception& e)
+        {
+            LOG_S(ERROR) << "getNetId cannot convert NETID to integer: " << e.what();
+            continue;
+        }
+        if(fallback_netid < 0)
+            fallback_netid = id;
+        if(jnet.value("flags", std::string("")).find("DISABLED") == std::string::npos)
+        {
+            netid = id;
+            break;
         }
     }
-    else
-    {
-        LOG_S(ERROR) << "getNetId received incorrect data from wpa daemon - cannot find network ID in: " << str_found;
-    }
+    if(netid < 0)
+        netid = fallback_netid;
+
+    if(netid < 0)
+        LOG_S(ERROR) << "getNetId cannot find network " << field_value << " in running configuration";
+
     return netid;
 }
 
@@ -2130,7 +2147,6 @@ json NmWorkerWpa::execCmdWpaSelect(NmCommandData* pcmd)
 {
     std::string ssid = "";
     std::string bssid = "";
-    std::string strSearch = "";
     std::string strResult = JSON_PARAM_SUCC;
     //bool idFound = false;
     //bool isConnected = false;
@@ -2173,8 +2189,7 @@ json NmWorkerWpa::execCmdWpaSelect(NmCommandData* pcmd)
     {
         if(!netid.empty())
         {
-            strSearch = "id="+netid+"\n";
-            str_found = searchLineInBuf("id="+netid+"\n", true);
+            str_found = searchLineInBuf("id="+netid, true, true);
             if(!str_found.empty())
             {
                 LOG_S(WARNING) << "Already connected to network " << netid;

@@ -160,7 +160,7 @@ protected:
     void getSuppParamsAsync(std::string, json&);
     std::vector<std::tuple<std::string, std::string>> GetWpaNetworkParams(std::string, int, int);
     bool enableNetwork(std::string, int);
-    std::string searchLineInBuf(const std::string, bool);
+    std::string searchLineInBuf(const std::string, bool, bool exact = false);
     int getNetId(std::string, std::string, std::string);
     // Core of WPA_LIST (talks to wpa_supplicant and builds the NETWORKS
     // json), factored out so it can be called with a plain ifname instead
