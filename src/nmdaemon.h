@@ -7,6 +7,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <regex>
+#include <sstream>
 
 #include <sys/types.h>
 #include <sys/socket.h>

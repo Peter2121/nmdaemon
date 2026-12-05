@@ -53,52 +53,102 @@ void NmDaemon::sock_receiver(sockpp::unix_socket sockin)
 
         if(!strBuf.empty())
         {
-            NmCommandData* request = nullptr;
-            res = false;
-            try
+            auto replyInvalid = [&](const std::string& logged)
             {
-                request = new NmCommandData(strBuf);
-                if(request->isValid())
-                {
-                    for(auto worker : workers)
-                    {
-                        res = worker->isValidCmd(request);
-                        if(res) break;
-                    }
-                }
-            }
-            catch(std::exception& e)
-            {
-                LOG_S(WARNING) << "Exception parsing request '" << Tool::hideSecrets(strBuf) << "': " << e.what();
-                res = false;
-            }
-
-            if(res)
-            {
-                LOG_S(INFO) << "Received valid request: " << Tool::hideSecrets(strBuf);
-                {
-                    std::lock_guard<std::mutex> lk(req_access);
-                    requests.emplace(request);
-                }
-                // D8 fix: wake the dispatcher immediately instead of
-                // leaving it to notice on its next poll.
-                req_cv.notify_one();
-            }
-            else
-            {
-                delete request;
-                LOG_S(INFO) << "Received invalid request: " << Tool::hideSecrets(strBuf);
+                LOG_S(INFO) << "Received invalid request: " << Tool::hideSecrets(logged);
                 json jsResult = { { JSON_PARAM_RESULT, JSON_PARAM_ERR }, { JSON_PARAM_ERR, JSON_DATA_ERR_INVALID_REQUEST } };
                 std::string strResult = jsResult.dump();
                 strlcpy(buf, strResult.c_str(), sizeof(buf));
+                std::lock_guard<std::mutex> lk(sock_access_write);
+                LOG_S(INFO) << "Writing to socket: " << (char*)buf;
+                nwrite = sockin.write_n(buf, sizeof(buf));
+                if(nwrite != (ssize_t)sizeof(buf))
+                    LOG_S(WARNING) << "Error writing to socket: wrote " << nwrite << " bytes, expected " << sizeof(buf) << "bytes";
+            };
+
+            // D1 fix ("Problem 1"): a client that writes two or more
+            // complete, unpadded JSON requests back-to-back with no read in
+            // between can have them all land in the same read() call,
+            // concatenated with nothing between them. json's own
+            // non-strict stream extraction (operator>>) parses exactly one
+            // complete top-level value at a time and leaves the stream
+            // positioned right after it - no delimiter needed - so loop it
+            // instead of treating the whole buffer as a single value.
+            std::istringstream iss(strBuf);
+            json jreq;
+            bool any_extracted = false;
+            while(true)
+            {
+                // nlohmann's own operator>> throws "unexpected end of
+                // input" rather than cleanly failing when the stream has
+                // nothing left at all (as opposed to some leftover bytes
+                // that don't form a complete value) - check for that first
+                // so a fully-consumed buffer doesn't get misreported below.
+                iss >> std::ws;
+                if(iss.eof())
+                    break;
+                try
                 {
-                    std::lock_guard<std::mutex> lk(sock_access_write);
-                    LOG_S(INFO) << "Writing to socket: " << (char*)buf;
-                    nwrite = sockin.write_n(buf, sizeof(buf));
-                    if(nwrite != (ssize_t)sizeof(buf))
-                        LOG_S(WARNING) << "Error writing to socket: wrote " << nwrite << " bytes, expected " << sizeof(buf) << "bytes";
+                    if(!(iss >> jreq))
+                        break;
+                }
+                catch(std::exception&)
+                {
+                    // "Problem 2" (deliberately NOT fixed here - see
+                    // PROBLEMS.md): this remaining chunk isn't a complete
+                    // JSON value. It may be genuinely malformed, or it may
+                    // be the start of a request whose rest hasn't arrived
+                    // in a later read() yet - nothing here can tell the two
+                    // apart without a persistent, variable-length
+                    // accumulator buffer carried across reads. Dropped
+                    // rather than guessed at.
+                    if(any_extracted)
+                        LOG_S(WARNING) << "Discarding unparsable trailing bytes after a valid request in the same read()";
+                    break;
+                }
+                any_extracted = true;
+
+                std::string oneReq = jreq.dump();
+                NmCommandData* request = nullptr;
+                res = false;
+                try
+                {
+                    request = new NmCommandData(oneReq);
+                    if(request->isValid())
+                    {
+                        for(auto worker : workers)
+                        {
+                            res = worker->isValidCmd(request);
+                            if(res) break;
+                        }
+                    }
+                }
+                catch(std::exception& e)
+                {
+                    LOG_S(WARNING) << "Exception parsing request '" << Tool::hideSecrets(oneReq) << "': " << e.what();
+                    res = false;
+                }
+
+                if(res)
+                {
+                    LOG_S(INFO) << "Received valid request: " << Tool::hideSecrets(oneReq);
+                    {
+                        std::lock_guard<std::mutex> lk(req_access);
+                        requests.emplace(request);
+                    }
+                    // D8 fix: wake the dispatcher immediately instead of
+                    // leaving it to notice on its next poll.
+                    req_cv.notify_one();
+                }
+                else
+                {
+                    delete request;
+                    replyInvalid(oneReq);
                 }
             }
+
+            if(!any_extracted)
+                replyInvalid(strBuf);
         }
         // D8 fix: sockin.read() above already blocks until the next
         // request or EOF, so this sleep only added latency, not throttling.
