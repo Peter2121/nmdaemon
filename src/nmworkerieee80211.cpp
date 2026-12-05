@@ -237,7 +237,6 @@ json NmWorkerIeee80211::execCmdScan(NmCommandData* pcmd)
     struct ieee80211req ireq;
     int i=0;
     const int IMAX=200;
-    static constexpr std::chrono::milliseconds WAIT_TIME = std::chrono::milliseconds(200);
 //    int sroute;
     std::string ifname;
     json cmd_json = {};
@@ -288,9 +287,16 @@ json NmWorkerIeee80211::execCmdScan(NmCommandData* pcmd)
         do {
             if (read(sock.handle(), buf.get(), BUFSIZE) < 0)
             {
+                // D2 fix: a read failure here is most commonly the 5s
+                // SO_RCVTIMEO (READ_TIMEOUT) firing because no scan-done
+                // message arrived in time - the documented "scan request
+                // failed" case, so fall back to the previous scan results
+                // like the ioctl-refused branch below does, instead of
+                // JSON_RESULT_ERR.
                 LOG_S(ERROR) << "Error in execCmdScan - cannot read from PF_ROUTE socket";
+                LOG_S(WARNING) << "SCAN_RESULTS will be returned";
                 sock.close();
-                return JSON_RESULT_ERR;
+                return execCmdScanResults(pcmd);
             }
             rtm = (struct rt_msghdr *) buf.get();
             if (rtm->rtm_version != RTM_VERSION)
@@ -300,12 +306,12 @@ json NmWorkerIeee80211::execCmdScan(NmCommandData* pcmd)
                 return JSON_RESULT_ERR;
             }
             ifan = (struct if_announcemsghdr *) rtm;
-            std::this_thread::sleep_for(WAIT_TIME);
             i++;
-        } while (rtm->rtm_type != RTM_IEEE80211 || ifan->ifan_what != RTM_IEEE80211_SCAN || ifname != ifan->ifan_name || i>IMAX);
+        } while ((rtm->rtm_type != RTM_IEEE80211 || ifan->ifan_what != RTM_IEEE80211_SCAN || ifname != ifan->ifan_name) && i<=IMAX);
         if(i>IMAX)
         {
             LOG_S(ERROR) << "Timeout waiting for response from PF_ROUTE socket";
+            LOG_S(WARNING) << "SCAN_RESULTS will be returned";
         }
     }
     else
