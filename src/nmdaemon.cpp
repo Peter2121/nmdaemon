@@ -15,6 +15,9 @@ void NmDaemon::shutdown()
 {
     stop_receiver = true;
     stop_dispatcher = true;
+    // D8 fix: wake a dispatcher that is waiting on req_cv immediately,
+    // instead of it only noticing on its next bounded wait_for timeout.
+    req_cv.notify_all();
 }
 
 void NmDaemon::sock_receiver(sockpp::unix_socket sockin)
@@ -73,8 +76,13 @@ void NmDaemon::sock_receiver(sockpp::unix_socket sockin)
             if(res)
             {
                 LOG_S(INFO) << "Received valid request: " << Tool::hideSecrets(strBuf);
-                std::lock_guard<std::mutex> lk(req_access);
-                requests.emplace(request);
+                {
+                    std::lock_guard<std::mutex> lk(req_access);
+                    requests.emplace(request);
+                }
+                // D8 fix: wake the dispatcher immediately instead of
+                // leaving it to notice on its next poll.
+                req_cv.notify_one();
             }
             else
             {
@@ -92,13 +100,15 @@ void NmDaemon::sock_receiver(sockpp::unix_socket sockin)
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // D8 fix: sockin.read() above already blocks until the next
+        // request or EOF, so this sleep only added latency, not throttling.
         if(stop_receiver)
             break;
     }
     sockin.close();
     LOG_S(INFO) << "Connection closed";
     stop_dispatcher = true;
+    req_cv.notify_all();
     if(dispatch_thread.joinable())
         dispatch_thread.join();
     LOG_S(INFO) << "Receiver stopped";
@@ -122,7 +132,11 @@ void NmDaemon::dispatcher(sockpp::unix_socket sockout)
     {
         NmCommandData* request = nullptr;
         {
-            std::lock_guard<std::mutex> lk(req_access);
+            std::unique_lock<std::mutex> lk(req_access);
+            // D8 fix: wait for sock_receiver's notify instead of polling
+            // every 500ms - the bounded wait_for is just a safety net in
+            // case a notify is ever missed, not the normal wakeup path.
+            req_cv.wait_for(lk, std::chrono::milliseconds(1000), [this]{ return !requests.empty() || stop_dispatcher.load(); });
             if(!requests.empty())
             {
                 request = requests.front();
@@ -172,7 +186,6 @@ void NmDaemon::dispatcher(sockpp::unix_socket sockout)
                 sockout.write_n(buf, NM_MAXBUF*sizeof(char));
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         if(stop_dispatcher)
             break;
     }

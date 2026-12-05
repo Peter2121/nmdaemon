@@ -5,6 +5,7 @@
 #include <queue>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <regex>
 
 #include <sys/types.h>
@@ -32,6 +33,9 @@ protected:
     std::atomic<bool> stop_dispatcher;
     std::atomic<bool> stop_receiver;
     std::mutex req_access;
+    // D8 fix: signals the dispatcher as soon as a request is queued or a
+    // stop is requested, instead of it polling the queue on a fixed sleep.
+    std::condition_variable req_cv;
     std::mutex sock_access_write;
     std::queue<NmCommandData*> requests;
     std::vector<NmWorkerBase*> workers;

@@ -1782,7 +1782,11 @@ json NmWorkerWpa::execCmdWpaConnect(NmCommandData* pcmd)
         }
         else if(!bssid.empty())
         {
-            str_found = searchLineInBuf("bssid="+bssid, true);
+            // D8 fix: exact match, consistent with the "id=" fix in D4b -
+            // a prefix match on a full MAC address is harmless, but was
+            // inconsistent and would misbehave for any caller that ever
+            // passed a partial BSSID.
+            str_found = searchLineInBuf("bssid="+bssid, true, true);
             if(!str_found.empty())
             {
                 LOG_S(WARNING) << "Already connected to network " << bssid;
@@ -2208,7 +2212,11 @@ json NmWorkerWpa::execCmdWpaSelect(NmCommandData* pcmd)
         }
         else if(!bssid.empty())
         {
-            str_found = searchLineInBuf("bssid="+bssid, true);
+            // D8 fix: exact match, consistent with the "id=" fix in D4b -
+            // a prefix match on a full MAC address is harmless, but was
+            // inconsistent and would misbehave for any caller that ever
+            // passed a partial BSSID.
+            str_found = searchLineInBuf("bssid="+bssid, true, true);
             if(!str_found.empty())
             {
                 LOG_S(WARNING) << "Already connected to network " << bssid;
