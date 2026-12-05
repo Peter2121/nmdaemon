@@ -1717,7 +1717,6 @@ json NmWorkerWpa::execCmdWpaConnect(NmCommandData* pcmd)
     std::string strResult = JSON_PARAM_SUCC;
     //bool idFound = false;
     const int MAXLINE = 32;
-    char* ptr1 = nullptr;
     //char* ptr2 = nullptr;
     std::string netid = "";
     int id = -1;
@@ -1773,7 +1772,14 @@ json NmWorkerWpa::execCmdWpaConnect(NmCommandData* pcmd)
         else if(!ssid.empty())
         {
             str_found = searchLineInBuf("ssid="+ssid, true);
-            if( (ptr1!=nullptr) && (str_found==("ssid="+ssid)) )
+            // D3 fix: this used to also require (ptr1!=nullptr), but ptr1
+            // was declared nullptr and never assigned anywhere in this
+            // function, so that half of the condition was always false -
+            // this "already connected" short-circuit could never fire for
+            // an SSID-based WPA_CONNECT, forcing every one through the
+            // full disconnect/reassociate sequence even when already
+            // connected to the right network.
+            if(str_found==("ssid="+ssid))
             {
                 LOG_S(WARNING) << "Already connected to network " << ssid;
                 return getJsonFromBufLines(JSON_PARAM_SUCC);
@@ -1807,8 +1813,14 @@ int NmWorkerWpa::getNetId(std::string ifname, std::string ssid, std::string bssi
     std::string field = "";
 
     std::string strCmd = COMMAND_LIST;
+    // D5 fix: this function returns int (-1 means "not found", per its own
+    // callers) - returning JSON_RESULT_ERR (a json object) here used to
+    // trigger nlohmann's implicit object->int conversion, which throws
+    // type_error at runtime; the dispatcher's generic catch then reported
+    // INTERNAL ERROR instead of a clean ERROR for what is really just "no
+    // such network".
     if(!wpaCtrlCmd(strCmd, ifname))
-        return JSON_RESULT_ERR;
+        return -1;
 
     if(!bssid.empty())
     {
@@ -1924,6 +1936,11 @@ json NmWorkerWpa::execCmdWpaSetPsk(NmCommandData* pcmd)
         return JSON_RESULT_ERR;
     }
 
+    // DETAILS:false (what publishWpaNetworkEvent's own getWpaNetworkJson
+    // always uses) never includes "psk" in the listing - safe to publish,
+    // no secret leaked to subscribers.
+    publishWpaNetworkEvent(NmCmd::WPA_SETPSK, ifname, id);
+
     return JSON_RESULT_SUCCESS;
 }
 
@@ -1953,6 +1970,8 @@ json NmWorkerWpa::execCmdWpaSetNetParam(NmCommandData* pcmd)
     {
         return JSON_RESULT_ERR;
     }
+
+    publishWpaNetworkEvent(NmCmd::WPA_SETPARAM, ifname, id);
 
     return JSON_RESULT_SUCCESS;
 }
@@ -1998,6 +2017,14 @@ json NmWorkerWpa::execCmdWpaSave(NmCommandData* pcmd)
         LOG_S(WARNING) << "execCmdWpaSave did not receive OK for " << strCmd << " command";
         return JSON_RESULT_ERR;
     }
+
+    // Unlike every other WPA-scope publish, this isn't about one network -
+    // WPA_SAVE persists the whole current runtime config for this
+    // interface to wpa_supplicant's config file, so there's no single
+    // network to re-fetch. Echoes which interface was saved, same
+    // identity-echo pattern used elsewhere when nothing more specific
+    // exists to report.
+    publishEvent(NmCmd::WPA_SAVE, { { JSON_PARAM_IF_NAME, ifname } });
 
     return JSON_RESULT_SUCCESS;
 }
@@ -2093,6 +2120,8 @@ json NmWorkerWpa::execCmdWpaSetBssid(NmCommandData* pcmd)
         LOG_S(WARNING) << "execCmdWpaSetBssid did not receive OK for " << strCmd << " command";
         return JSON_RESULT_ERR;
     }
+
+    publishWpaNetworkEvent(NmCmd::WPA_SET_BSSID, ifname, id);
 
     return JSON_RESULT_SUCCESS;
 }

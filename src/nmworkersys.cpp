@@ -703,8 +703,18 @@ json NmWorkerSys::execCmdRcConfWrite(NmCommandData *pcmd)
         return JSON_RESULT_ERR;
     if(!prcConf->setRcIpConfig(jdata))
         return JSON_RESULT_ERR;
-    else
-        return JSON_RESULT_SUCCESS;
+
+    // Re-fetch via the same call RCCONF_READ itself uses, on the same
+    // RcConf instance that just wrote the file - the canonical
+    // just-written state, not an echo of whatever the request happened to
+    // contain.
+    {
+        json rcJson = prcConf->getRcIpConfig();
+        if(rcJson.contains(JSON_PARAM_DATA))
+            publishEvent(NmCmd::RCCONF_WRITE, rcJson[JSON_PARAM_DATA]);
+    }
+
+    return JSON_RESULT_SUCCESS;
 }
 
 json NmWorkerSys::execCmdJailList(NmCommandData*)
@@ -803,6 +813,14 @@ json NmWorkerSys::execCmdResolvConfWrite(NmCommandData *pcmd)
         return JSON_RESULT_ERR;
     if(!presConf->setConfig(jdata))
         return JSON_RESULT_ERR;
-    else
-        return JSON_RESULT_SUCCESS;
+
+    // Re-fetch via the same call RESOLVCONF_READ itself uses, on the same
+    // ResolvConf instance that just wrote the file.
+    {
+        json resJson = presConf->getConfig();
+        if(resJson.contains(JSON_PARAM_DATA))
+            publishEvent(NmCmd::RESOLVCONF_WRITE, resJson[JSON_PARAM_DATA]);
+    }
+
+    return JSON_RESULT_SUCCESS;
 }

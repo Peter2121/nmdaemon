@@ -399,6 +399,35 @@ namespace
         return { true, "IF_GET on " + ifname + " matches a real interface" };
     }
 
+    // IP4_GET_DHCP_STATUS is read-only (no notification - see STATUS.md).
+    // Cross-checked against IF_GET's own "DHCP_ENABLED" boolean field for
+    // the same interface: two independent code paths
+    // (execCmdDHCPGetStatus's own direct Tool::isDHCPEnabled() call vs.
+    // Tool::getIfInfoJson()'s own call to the same underlying check) that
+    // should always agree.
+    TestResult testIp4GetDhcpStatus(const std::string& ifname)
+    {
+        auto statusResp = g_client.send({ { JSON_PARAM_SCOPE, "INTERFACE" }, { JSON_PARAM_CMD, "IP4_GET_DHCP_STATUS" }, { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+        if(!resultIsSuccess(statusResp) || !statusResp->contains(JSON_PARAM_DATA) || !(*statusResp)[JSON_PARAM_DATA].contains(JSON_DATA_DHCP_STATUS))
+            return { false, "IP4_GET_DHCP_STATUS failed: " + (statusResp ? statusResp->dump() : "no response") };
+
+        std::string dhcpStatus = (*statusResp)[JSON_PARAM_DATA].value(JSON_DATA_DHCP_STATUS, std::string());
+        if(dhcpStatus != JSON_DATA_ENABLED && dhcpStatus != JSON_DATA_DISABLED)
+            return { false, "IP4_GET_DHCP_STATUS returned an unexpected " + JSON_DATA_DHCP_STATUS + " value: '" + dhcpStatus + "'" };
+
+        auto getResp = g_client.send({ { JSON_PARAM_SCOPE, "INTERFACE" }, { JSON_PARAM_CMD, "IF_GET" }, { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+        if(!resultIsSuccess(getResp) || !getResp->contains(JSON_PARAM_DATA))
+            return { false, "IF_GET failed while cross-checking IP4_GET_DHCP_STATUS: " + (getResp ? getResp->dump() : "no response") };
+
+        bool ifGetDhcpEnabled = (*getResp)[JSON_PARAM_DATA].value(JSON_PARAM_DHCP_ENABLED, false);
+        bool statusDhcpEnabled = (dhcpStatus == JSON_DATA_ENABLED);
+        if(ifGetDhcpEnabled != statusDhcpEnabled)
+            return { false, "IP4_GET_DHCP_STATUS reports " + JSON_DATA_DHCP_STATUS + "='" + dhcpStatus + "' but IF_GET reports "
+                             + JSON_PARAM_DHCP_ENABLED + "=" + (ifGetDhcpEnabled ? "true" : "false") + " - should agree" };
+
+        return { true, "IP4_GET_DHCP_STATUS on " + ifname + " reports '" + dhcpStatus + "', agrees with IF_GET's own " + JSON_PARAM_DHCP_ENABLED + " field" };
+    }
+
     // Every MTU_SET deliberately produces *two* notifications to an
     // INTERFACE-scope subscriber: this command's own EVENT=MTU_SET publish,
     // and a kernel-sourced EVENT=IF_INFO_CHANGED one (SIOCSIFMTU itself
@@ -1405,13 +1434,23 @@ namespace
         if(!listener.listenOn(g_notifySockPath))
             return { false, "could not create local notification listening socket" };
 
-        auto subResp = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "SUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath },
-                                        { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+        // No filter: g_defaultRouteSnapshot.ifname was captured once in
+        // main(), before any test ran, but confirmed LIVE (this exact
+        // test, on this exact box) that the real default route's
+        // interface can change between then and now - this box runs
+        // DHCP on both wlan0 and re0, sharing the same subnet/gateway, and
+        // an earlier test toggling wlan0 up/down is enough to make its own
+        // dhclient reclaim the default route out from under re0's. A
+        // filter keyed on the stale snapshot's interface would then never
+        // match the real event's actual interface and silently drop every
+        // notification (exactly what happened before this was caught) -
+        // matching on gateway content instead (already done below) is
+        // robust to this regardless of which interface ends up involved.
+        auto subResp = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "SUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
         if(!resultIsSuccess(subResp))
             return { false, "SUBSCRIBE failed: " + (subResp ? subResp->dump() : "no response") };
         auto unsubscribe = [&] {
-            g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "UNSUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath },
-                            { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+            g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "UNSUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
         };
         // A FAILURE partway through this one test must not leave the box
         // without a default route for the rest of the run too - this is
@@ -1541,12 +1580,17 @@ namespace
             return { false, *setNotifErr2 };
         }
 
-        // --- RT_DEF_GET cross-check: the kernel should resolve the SAME
-        // interface as before, even though we didn't specify one ---
+        // --- RT_DEF_GET cross-check: the kernel should resolve the
+        // gateway correctly even though we didn't specify an interface -
+        // NOT asserting it picks the exact same interface as before: on
+        // this box wlan0 and re0 share the same subnet/gateway, so which
+        // one the kernel resolves a bare gateway to is legitimately
+        // ambiguous and can differ run to run - that's a real property of
+        // this network, not something either nmdaemon or this test
+        // controls, so it isn't asserted either way.
         auto getResp2 = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "RT_DEF_GET" } });
         bool getOk2 = resultIsSuccess(getResp2) && getResp2->contains(JSON_PARAM_DATA)
-                      && (*getResp2)[JSON_PARAM_DATA].value(JSON_PARAM_IPV4_GW, std::string()) == gw
-                      && (*getResp2)[JSON_PARAM_DATA].value(JSON_PARAM_IF_NAME, std::string()) == ifname;
+                      && (*getResp2)[JSON_PARAM_DATA].value(JSON_PARAM_IPV4_GW, std::string()) == gw;
 
         unsubscribe();
         // Already restored to the original gw/ifname by this point if
@@ -1554,8 +1598,8 @@ namespace
         // main() is still a harmless, idempotent safety net regardless.
 
         if(!getOk2)
-            return { false, "RT_DEF_GET after RT_DEF_SET (without INTERFACE NAME) did not resolve back to the original gateway/interface ("
-                             + gw + "/" + ifname + "): " + (getResp2 ? getResp2->dump() : "no response") };
+            return { false, "RT_DEF_GET after RT_DEF_SET (without INTERFACE NAME) did not resolve back to the original gateway ("
+                             + gw + "): " + (getResp2 ? getResp2->dump() : "no response") };
 
         return { true, "RT_DEF_DEL/RT_DEF_SET (with and without INTERFACE NAME) on the default route (" + gw + " via " + ifname
                         + ") all confirmed via 'route get default' and their respective notifications (including kernel-sourced RT_ADDED/RT_REMOVED)" };
@@ -1603,13 +1647,16 @@ namespace
         if(!listener.listenOn(g_notifySockPath))
             return { false, "could not create local notification listening socket" };
 
-        auto subResp = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "SUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath },
-                                        { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+        // No filter - see testDefaultRouteLifecycle's own comment on this:
+        // confirmed live that this box's default-route interface can
+        // change out from under a stale snapshot (dual DHCP interfaces,
+        // same subnet/gateway), so matching on gateway/destination content
+        // instead (already done below) is the robust choice.
+        auto subResp = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "SUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
         if(!resultIsSuccess(subResp))
             return { false, "SUBSCRIBE failed: " + (subResp ? subResp->dump() : "no response") };
         auto unsubscribe = [&] {
-            g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "UNSUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath },
-                            { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname } } } });
+            g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "UNSUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
         };
         // Best-effort: this test's own added route must not survive a
         // failed run - unlike the default route, nothing else restores
@@ -1717,12 +1764,16 @@ namespace
             return { false, *setNotifErr2 };
         }
 
-        // --- RT_GET cross-check again - confirms the kernel resolved the
-        // same interface even though we didn't specify one this time ---
+        // --- RT_GET cross-check again - NOT asserting it resolves to the
+        // same interface as before: on this box wlan0 and re0 share the
+        // same subnet/gateway, so which one the kernel resolves a
+        // no-interface-specified route to is legitimately ambiguous and
+        // can differ run to run - a real property of this network, not
+        // something either nmdaemon or this test controls (see
+        // testDefaultRouteLifecycle's own comment on the same point).
         auto getResp2 = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "RT_GET" },
                                          { JSON_PARAM_DATA, { { JSON_PARAM_IPV4_ADDR, dest }, { JSON_PARAM_IPV4_MASK, mask } } } });
-        bool getOk2 = resultIsSuccess(getResp2) && getResp2->contains(JSON_PARAM_DATA) && matchesRoute((*getResp2)[JSON_PARAM_DATA])
-                      && (*getResp2)[JSON_PARAM_DATA].value(JSON_PARAM_IF_NAME, std::string()) == ifname;
+        bool getOk2 = resultIsSuccess(getResp2) && getResp2->contains(JSON_PARAM_DATA) && matchesRoute((*getResp2)[JSON_PARAM_DATA]);
 
         // --- final RT_DEL - this test's own route must not survive the run ---
         auto delResp2 = g_client.send({ { JSON_PARAM_SCOPE, "ROUTE" }, { JSON_PARAM_CMD, "RT_DEL" },
@@ -1741,7 +1792,7 @@ namespace
         unsubscribe();
 
         if(!getOk2)
-            return { false, "RT_GET after RT_SET (without INTERFACE NAME) did not resolve back to the expected interface (" + ifname + "): "
+            return { false, "RT_GET after RT_SET (without INTERFACE NAME) did not report the route back correctly: "
                              + (getResp2 ? getResp2->dump() : "no response") };
         if(!removed)
             return { false, "RT_SET/RT_GET succeeded but the final cleanup RT_DEL failed: " + (delResp2 ? delResp2->dump() : "no response")
@@ -1851,6 +1902,148 @@ namespace
 
         return { true, "WPA_STATUS and WIFI_STATUS both succeeded on " + ifname
                         + (wpaSsid.empty() ? " (not currently associated, nothing to cross-check)" : ", SSID '" + wpaSsid + "' agrees between both") };
+    }
+
+    // Exercises WPA_ADD, WPA_ENABLE, WPA_DISABLE, and WPA_REMOVE against
+    // one disposable test network - never touching any of the user's real
+    // configured networks (profile OPEN, no PSK needed, never actually
+    // associated to). Confirmed from nmworkerwpa.cpp that none of these
+    // have a kernel-sourced counterpart - WPA-scope network-config edits
+    // never touch PF_ROUTE at all - so each produces exactly ONE
+    // notification: its own command-triggered echo.
+    //
+    // Unlike every other scope's notifications, WPA-scope DATA has no
+    // top-level "INTERFACE NAME" field at all - confirmed live (not
+    // assumed): it's just `{"NETWORK": {"network id":..., "ssid":...,
+    // "bssid":..., "flags":...}}`. So this subscribes with NO filter
+    // (nothing to filter on) and matches by the network's own resolved
+    // "network id" instead, same raw lowercase field spelling wpa_cli
+    // itself uses (not a JSON_PARAM_* constant - there isn't one for
+    // this, same gotcha already hit for WPA_STATUS's own "ssid" field).
+    TestResult testWpaAddEnableDisableRemove(const std::string& ifname)
+    {
+        NotificationListener listener;
+        if(!listener.listenOn(g_notifySockPath))
+            return { false, "could not create local notification listening socket" };
+
+        auto subResp = g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "SUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
+        if(!resultIsSuccess(subResp))
+            return { false, "SUBSCRIBE failed: " + (subResp ? subResp->dump() : "no response") };
+        auto unsubscribe = [&] {
+            g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "UNSUBSCRIBE" }, { JSON_PARAM_SOCKET, g_notifySockPath } });
+        };
+
+        const std::string ssid = "nmtest-wpa-lifecycle";
+        std::string netid; // resolved once WPA_ADD succeeds; cleared once WPA_REMOVE succeeds
+
+        // Best-effort: this test's own added network must not survive a
+        // failed run.
+        auto cleanup = [&] {
+            if(!netid.empty())
+                g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "WPA_REMOVE" },
+                                { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname }, { JSON_PARAM_NETID, std::stoi(netid) } } } });
+        };
+
+        auto networkIdIs = [](const std::string& expectedNetId) {
+            return [expectedNetId](const json& data) {
+                return data.contains(JSON_PARAM_NETWORK) && data[JSON_PARAM_NETWORK].value("network id", std::string()) == expectedNetId;
+            };
+        };
+        auto networkDisabledIs = [](bool expectedDisabled) {
+            return [expectedDisabled](const json& data) {
+                if(!data.contains(JSON_PARAM_NETWORK))
+                    return false;
+                bool isDisabled = data[JSON_PARAM_NETWORK].value("flags", std::string()).find("DISABLED") != std::string::npos;
+                return isDisabled == expectedDisabled;
+            };
+        };
+
+        // --- WPA_ADD ---
+        auto addResp = g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "WPA_ADD" },
+                                        { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname }, { JSON_PARAM_SSID, ssid }, { JSON_PARAM_PROFILE, JSON_DATA_WPA_PROFILE_OPEN } } } });
+        if(!resultIsSuccess(addResp) || !addResp->contains(JSON_PARAM_DATA) || !(*addResp)[JSON_PARAM_DATA].contains(JSON_PARAM_NETWORK))
+        {
+            unsubscribe();
+            return { false, "WPA_ADD failed: " + (addResp ? addResp->dump() : "no response") };
+        }
+        netid = (*addResp)[JSON_PARAM_DATA][JSON_PARAM_NETWORK].value("network id", std::string());
+        if(netid.empty())
+        {
+            unsubscribe();
+            return { false, "WPA_ADD succeeded but did not report a network id: " + addResp->dump() };
+        }
+        auto addNotifErr = verifyNotifications(listener, 10, {
+            { "WPA_ADD", networkIdIs(netid), "command-triggered WPA_ADD for network " + netid },
+        });
+        if(addNotifErr)
+        {
+            unsubscribe();
+            cleanup();
+            return { false, *addNotifErr };
+        }
+
+        // --- WPA_ENABLE ---
+        auto enableResp = g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "WPA_ENABLE" },
+                                           { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname }, { JSON_PARAM_NETID, std::stoi(netid) } } } });
+        if(!resultIsSuccess(enableResp))
+        {
+            unsubscribe();
+            cleanup();
+            return { false, "WPA_ENABLE failed: " + (enableResp ? enableResp->dump() : "no response") };
+        }
+        auto enableNotifErr = verifyNotifications(listener, 10, {
+            { "WPA_ENABLE", [&](const json& data) { return networkIdIs(netid)(data) && networkDisabledIs(false)(data); },
+              "command-triggered WPA_ENABLE for network " + netid },
+        });
+        if(enableNotifErr)
+        {
+            unsubscribe();
+            cleanup();
+            return { false, *enableNotifErr };
+        }
+
+        // --- WPA_DISABLE ---
+        auto disableResp = g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "WPA_DISABLE" },
+                                            { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname }, { JSON_PARAM_NETID, std::stoi(netid) } } } });
+        if(!resultIsSuccess(disableResp))
+        {
+            unsubscribe();
+            cleanup();
+            return { false, "WPA_DISABLE failed: " + (disableResp ? disableResp->dump() : "no response") };
+        }
+        auto disableNotifErr = verifyNotifications(listener, 10, {
+            { "WPA_DISABLE", [&](const json& data) { return networkIdIs(netid)(data) && networkDisabledIs(true)(data); },
+              "command-triggered WPA_DISABLE for network " + netid },
+        });
+        if(disableNotifErr)
+        {
+            unsubscribe();
+            cleanup();
+            return { false, *disableNotifErr };
+        }
+
+        // --- WPA_REMOVE (also this test's own cleanup) ---
+        auto removeResp = g_client.send({ { JSON_PARAM_SCOPE, "WPA" }, { JSON_PARAM_CMD, "WPA_REMOVE" },
+                                           { JSON_PARAM_DATA, { { JSON_PARAM_IF_NAME, ifname }, { JSON_PARAM_NETID, std::stoi(netid) } } } });
+        bool removed = resultIsSuccess(removeResp);
+        std::optional<std::string> removeNotifErr;
+        if(removed)
+        {
+            removeNotifErr = verifyNotifications(listener, 10, {
+                { "WPA_REMOVE", networkIdIs(netid), "command-triggered WPA_REMOVE for network " + netid },
+            });
+            netid.clear(); // already removed - cleanup() must not try again
+        }
+
+        unsubscribe();
+
+        if(!removed)
+            return { false, "WPA_ADD/WPA_ENABLE/WPA_DISABLE succeeded but WPA_REMOVE failed: " + (removeResp ? removeResp->dump() : "no response")
+                             + " (a stray test network '" + ssid + "' may still be present - remove it manually via wpa_cli)" };
+        if(removeNotifErr)
+            return { false, *removeNotifErr };
+
+        return { true, "WPA_ADD/WPA_ENABLE/WPA_DISABLE/WPA_REMOVE on a disposable test network ('" + ssid + "') all confirmed via their respective notifications" };
     }
 
     // ---- config loading / generation ---------------------------------------
@@ -2057,6 +2250,7 @@ int main()
     g_defaultRouteSnapshot = snapshotDefaultRoute();
 
     runTest("IF_GET on " + g_wirelessIf, [&] { return testIfGet(g_wirelessIf); });
+    runTest("IP4_GET_DHCP_STATUS on " + g_wirelessIf, [&] { return testIp4GetDhcpStatus(g_wirelessIf); });
     runTest("MTU_GET/MTU_SET roundtrip + notifications on " + g_wirelessIf, [&] { return testMtuRoundtrip(g_wirelessIf); });
     runTest("IF_ENABLE/IF_DISABLE roundtrip + notifications on " + g_wirelessIf, [&] { return testIfEnableDisableRoundtrip(g_wirelessIf); });
     runTest("IF_ADD/IF_REMOVE/IF_LIST epair59 + notifications", [&] { return testIfAddRemoveEpair("epair59"); });
@@ -2071,6 +2265,7 @@ int main()
         runTest("WPA_LIST on " + g_wirelessIf, [&] { return testWpaList(g_wirelessIf); });
         runTest("WPA_LIST_IF includes " + g_wirelessIf, [&] { return testWpaListIf(g_wirelessIf); });
         runTest("WPA_STATUS/WIFI_STATUS on " + g_wirelessIf, [&] { return testWpaStatusWifiStatus(g_wirelessIf); });
+        runTest("WPA_ADD/WPA_ENABLE/WPA_DISABLE/WPA_REMOVE on " + g_wirelessIf + " + notifications", [&] { return testWpaAddEnableDisableRemove(g_wirelessIf); });
     }
     if(!g_ethernetIf.empty())
         runTest("IF_GET on " + g_ethernetIf + " (ethernet)", [&] { return testIfGet(g_ethernetIf); });

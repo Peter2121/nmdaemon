@@ -57,6 +57,7 @@ So far, only these SYSTEM-scope commands publish to SYSTEM subscribers, and only
 
 - `IF_ENABLE`, `IF_DISABLE`, `IF_REMOVE`: the event's `DATA` is exactly the command's own `DATA` as received.
 - `IF_ADD`: the event's `DATA` is `{ "INTERFACE NAME": "<name>", "INTERFACE TYPE": "<type>" }` (the actual created name/type, not necessarily verbatim from the request).
+- `RCCONF_WRITE`, `RESOLVCONF_WRITE`: the event's `DATA` is the same object an `RCCONF_READ`/`RESOLVCONF_READ` would return - re-fetched from the file right after writing it, on the same `RcConf`/`ResolvConf` instance that just wrote it, not an echo of whatever the request happened to contain.
 
 SYSTEM-scope subscribers *also* get a second, independent source of events, same model and same reasoning as INTERFACE scope below: `NmWorkerSys` runs its own `PF_ROUTE` monitor thread (a separate socket and thread from `NmWorkerIf`'s - each scope's worker listens independently for its own subscribers, nothing is shared between them), reporting kernel notifications uniformly regardless of what caused them:
 
@@ -88,8 +89,9 @@ ROUTE-scope subscribers *also* get a second, independent source of events, same 
 WPA-scope subscribers get these so far:
 
 - `WPA_ADD`: the event's `DATA` is `{ "NETWORK": {<entry>} }` for the newly-added network only - the same single-network object the command's own response already returns.
-- `WPA_ENABLE`, `WPA_DISABLE`: the event's `DATA` is that same `{ "NETWORK": {<entry>} }` shape, re-fetched by `NETID` from the interface's network list after the change (the network itself still exists, just toggled).
+- `WPA_ENABLE`, `WPA_DISABLE`, `WPA_SETPSK`, `WPA_SETPARAM`, `WPA_SET_BSSID`: the event's `DATA` is that same `{ "NETWORK": {<entry>} }` shape, re-fetched by `NETID` from the interface's network list after the change (the network itself still exists, just toggled/edited). The listing this re-fetch uses is always `DETAILS:false`, so `WPA_SETPSK`'s own event never includes the `psk` field itself - no secret is leaked to subscribers.
 - `WPA_REMOVE`: the event's `DATA` is `{ "NETWORK": {...} }` containing just the removed network's resolved `"network id"` (plus `SSID`/`BSSID` if that's how the request identified it) - there's no network left to re-fetch, so this is an echo of its identity, not a snapshot of its former configuration.
+- `WPA_SAVE`: unlike every other WPA-scope event above, this isn't about one network - `WPA_SAVE` persists wpa\_supplicant's entire current runtime configuration for this interface to its config file, so there's nothing single to re-fetch. The event's `DATA` is just `{ "INTERFACE NAME": "<name>" }`, echoing which interface's config was saved.
 
 WIFI-scope subscribers work differently from every other scope above: none of them are published from inside a WIFI/WPA command handler. Instead, `NmWorkerIeee80211` runs a background thread for its whole lifetime, listening directly on a `PF_ROUTE` socket for the kernel's own `RTM_IEEE80211` notifications - the same messages `ifconfig`/`wpa_cli`/a roaming daemon would see too, regardless of whether nmdaemon had anything to do with causing them. This was deliberate: there is no reliable way to attribute these events to "a command nmdaemon ran" vs. "something external" (the kernel doesn't record an origin for them, and the chain from a command like `WPA_CONNECT` to an eventual `ASSOC` is asynchronous and multi-hop anyway) - so rather than publish a partial, command-triggered subset, every WIFI-scope event comes uniformly from the one source that actually sees all of them. One `EVENT` value per kernel sub-event, each a notification-only `NmCmd` that's never dispatched as a command:
 
