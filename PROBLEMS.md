@@ -71,3 +71,19 @@ Likely causes:
 ### D8. Minor
 - `src/nmworkerwpa.cpp:1766` (and `:2174`): the "already connected by BSSID" check uses `searchLineInBuf("bssid="+bssid, true)`, a prefix match on the BSSID text. It is harmless for full MAC addresses but inconsistent with D4b.
 - The receiver loop sleeps 200 ms after every request (`src/nmdaemon.cpp:95`), and the dispatcher sleeps 500 ms per loop (`:175`). Each request therefore has up to about 0.7 s of extra delay. A condition variable on the `requests` queue would remove the dispatcher's polling.
+
+### D9. `WIFI_SCAN` disconnects an associated interface
+Found on 2026-12-05 while testing the pc-networkmanager client (its periodic refresh used to send `WIFI_SCAN` every 60–180 s).
+
+- **Observed:** wlan0 (iwlwifi) was associated to `ppp-rrr` / `3a:07:16:e6:87:54`, `wpa_state=COMPLETED`, and stable for 60 s with no scans. After one `WIFI_SCAN` (took 5.2 s):
+  - `ifconfig wlan0` showed `status: no carrier`, `wpa_cli status` showed `wpa_state=SCANNING`.
+  - `WIFI_STATUS` sent right after the scan returned `{"BSSID":"","SSID":""}`.
+  - The station then re-associated to a *different* access point of the same network (`3a:07:16:35:3c:f0`).
+- With the old client this happened on every periodic refresh. It produced the "bouncing" status seen in NetworkTray: an empty `WIFI_STATUS`, `IF_LIST` `STATUS` alternating between `ASSOCIATED` and `NO_CARRIER`, and the BSSID changing between refreshes.
+- **Cause:** `execCmdScan()` (`src/nmworkerieee80211.cpp`) requests a foreground scan: `sr_flags = IEEE80211_IOC_SCAN_ACTIVE | IEEE80211_IOC_SCAN_NOPICK | IEEE80211_IOC_SCAN_ONCE`, with `IEEE80211_IOC_SCAN_BGSCAN` commented out. On a station in RUN state, net80211 leaves RUN for a foreground scan, and wpa_supplicant then reselects a network.
+- **Possible fix:** when the interface is associated, either:
+  - use `IEEE80211_IOC_SCAN_BGSCAN`, if the driver supports background scanning (`IEEE80211_C_BGSCAN`; `ifconfig -v wlan0` shows `-bgscan` here); or
+  - return the cached results (`execCmdScanResults()`) instead of starting a foreground scan, or start it only when the client asks for it explicitly (for example a `"FORCE": true` field).
+
+  Another option is to let wpa_supplicant do the scan (`WPA_SCAN`), since it already knows how to scan while associated.
+- **Client-side workaround (pc-networkmanager phase 2, problem N3):** the periodic refresh now uses `WIFI_SCAN_RESULTS`. `WIFI_SCAN` is sent only on an explicit user action ("Scan Wifi", wificonfig "Rescan").
