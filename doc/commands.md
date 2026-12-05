@@ -695,6 +695,10 @@ For example:
 
     { "SCOPE" : "WPA", "CMD": "WPA_CONNECT", "DATA": { "INTERFACE NAME": "wlan0", "NETID": 28 } }
 
+Besides `{ "RESULT": "SUCCESS" }` (with the connected network's status as `DATA`, same shape as `WPA_STATUS`) and a bare `{ "RESULT": "ERROR" }` for a request that couldn't even be attempted (bad `INTERFACE NAME`, no `SSID`/`BSSID`/`NETID` given, a control-interface command itself failing), a failed connection attempt that got far enough to read back status can return two more specific results, each with that last-read status as `DATA`:
+- `{ "RESULT": "TIMEOUT", "DATA": {...} }`: `wpa_state` never reached `COMPLETED` - most likely a wrong PSK, the network out of range, or a driver issue.
+- `{ "RESULT": "NETID MISMATCH", "DATA": {...} }`: `wpa_state` did reach `COMPLETED`, but for a different network than the one requested - most commonly wpa\_supplicant falling back to the previously-connected network because the requested one failed or became unreachable. `DATA` shows which network it actually ended up on.
+
 ---
 
     { "SCOPE": "WPA", "CMD": "WPA_CONNECT_ASYNC", "SOCKET": "<client_socket_path>", "REQUEST": "<request_id>", "DATA": { "INTERFACE NAME": "<if_name>", "SSID": "<net_ssid>" } }

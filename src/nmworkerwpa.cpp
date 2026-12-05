@@ -932,13 +932,23 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
                 break;
             }
         }
+        // D4c: never got back to wpa_state=COMPLETED even after the
+        // driver-reset workaround - a real connection failure (wrong PSK,
+        // AP out of range, driver/timeout issue), not an id mismatch.
         if(!status_found)
-            return getJsonFromBufLines(JSON_PARAM_ERR);
+            return getJsonFromBufLines(JSON_DATA_ERR_TIMEOUT);
 
         str_found = searchLineInBuf("id="+netid, true, true);
         if(str_found.empty())
         {
-            str_result = JSON_PARAM_ERR;
+            // D4c: wpa_state did reach COMPLETED, just not for the
+            // requested network id - most commonly wpa_supplicant falling
+            // back to the previously-connected network because the
+            // requested one failed or is unreachable. Tell the client that
+            // explicitly instead of a bare ERROR, which used to be (and
+            // still can be, for genuinely unrelated reasons) read as "wrong
+            // password".
+            str_result = JSON_DATA_ERR_NETID_MISMATCH;
         }
         else
         {

@@ -24,6 +24,12 @@ const std::string JSON_DATA_ERR_AUTH_FAILED = "AUTHENTICATION FAILED";
 const std::string JSON_DATA_ERR_NOT_AVAILABLE = "NOT AVAILABLE";
 const std::string JSON_DATA_ERR_DRV_REQ_FAILED = "DRIVER REQUEST FAILED";
 const std::string JSON_DATA_ERR_NO_DATA = "NO DATA";
+// D4c: WPA_CONNECT-specific reasons for an otherwise-ambiguous ERROR -
+// distinguishes "never got back to wpa_state=COMPLETED at all" from
+// "got to COMPLETED, but for a different network than the one requested"
+// (e.g. wpa_supplicant fell back to the previously-connected network).
+const std::string JSON_DATA_ERR_TIMEOUT = "TIMEOUT";
+const std::string JSON_DATA_ERR_NETID_MISMATCH = "NETID MISMATCH";
 const std::string JSON_PARAM_ADDR_TYPE = "ADDRESS TYPE";
 const std::string JSON_PARAM_ADDR_PRIMARY = "PRIMARY";
 const std::string JSON_PARAM_ADDR_RUNNING = "RUNNING";
