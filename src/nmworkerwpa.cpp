@@ -868,6 +868,25 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
         return JSON_RESULT_ERR;
     }
 
+    // D10 fix: wpa_supplicant's own re-scan during REASSOCIATE can be
+    // answered straight from net80211's kernel scan cache (driver_bsd adds
+    // IEEE80211_IOC_SCAN_CHECK whenever the SCAN command carries SSIDs,
+    // which it always does here), and that cache can be up to 60s stale -
+    // long enough to miss the very network being connected to. Run a real,
+    // uncached active scan first so wpa_supplicant's cache is guaranteed
+    // fresh. Best-effort: any outcome other than a clean completion is
+    // logged and otherwise ignored, not a gate on the connect attempt
+    // itself.
+    switch(Tool::runActiveScanAndWait(ifname))
+    {
+        case ActiveScanResult::COMPLETED:
+            break;
+        case ActiveScanResult::PROTOCOL_ERROR:
+        case ActiveScanResult::FAILED:
+            LOG_S(WARNING) << "wpaConnectCmd: pre-connect scan did not complete cleanly for " << ifname << ", continuing anyway";
+            break;
+    }
+
     if(!wpaCtrlCmd(COMMAND_REASSOCIATE, "Associated with", ifname))
     {
         LOG_S(WARNING) << "wpaConnectCmd did not receive CTRL-EVENT-CONNECTED, trying to connect";

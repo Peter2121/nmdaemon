@@ -233,20 +233,8 @@ bool NmWorkerIeee80211::isValidCmd(NmCommandData* pcmd)
 // ifconfig code is used here
 json NmWorkerIeee80211::execCmdScan(NmCommandData* pcmd)
 {
-    struct ieee80211_scan_req sr;
-    struct ieee80211req ireq;
-    int i=0;
-    const int IMAX=200;
-//    int sroute;
     std::string ifname;
     json cmd_json = {};
-    const short BUFSIZE = 2048;
-//    char buf[2048];
-    struct if_announcemsghdr *ifan;
-    struct rt_msghdr *rtm;
-    struct timeval tv;
-    tv.tv_sec = READ_TIMEOUT;
-    tv.tv_usec = 0;
 
     try {
         cmd_json = pcmd->getJsonData();
@@ -256,72 +244,21 @@ json NmWorkerIeee80211::execCmdScan(NmCommandData* pcmd)
         return JSON_RESULT_ERR;
     }
 
-    std::unique_ptr<char[]> buf = std::make_unique<char[]>(BUFSIZE);
-    sockpp::socket sock = sockpp::socket::create(PF_ROUTE, SOCK_RAW);
-    // TODO: use sockpp method of setting the options
-    setsockopt(sock.handle(), SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
-    setsockopt(sock.handle(), SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
-//    sroute = socket(PF_ROUTE, SOCK_RAW, 0);
-//    if (sroute < 0) {
-//        perror("socket(PF_ROUTE,SOCK_RAW)");
-//        return;
-//    }
-    memset(buf.get(), 0, BUFSIZE);
-    memset(&ireq, 0, sizeof(ireq));
-    strlcpy(ireq.i_name, ifname.c_str(), sizeof(ireq.i_name));
-    ireq.i_type = IEEE80211_IOC_SCAN_REQ;
-
-    memset(&sr, 0, sizeof(sr));
-    sr.sr_flags = IEEE80211_IOC_SCAN_ACTIVE
-    //        | IEEE80211_IOC_SCAN_BGSCAN
-            | IEEE80211_IOC_SCAN_NOPICK
-            | IEEE80211_IOC_SCAN_ONCE;
-    sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
-    sr.sr_nssid = 0;
-
-    ireq.i_data = &sr;
-    ireq.i_len = sizeof(sr);
-
-    if (ioctl(sock.handle(), SIOCS80211, &ireq) == 0)
+    // D10/D9: the ioctl+PF_ROUTE scan-and-wait logic now lives in
+    // Tool::runActiveScanAndWait(), shared with WPA_CONNECT's pre-scan.
+    switch(Tool::runActiveScanAndWait(ifname))
     {
-        do {
-            if (read(sock.handle(), buf.get(), BUFSIZE) < 0)
-            {
-                // D2 fix: a read failure here is most commonly the 5s
-                // SO_RCVTIMEO (READ_TIMEOUT) firing because no scan-done
-                // message arrived in time - the documented "scan request
-                // failed" case, so fall back to the previous scan results
-                // like the ioctl-refused branch below does, instead of
-                // JSON_RESULT_ERR.
-                LOG_S(ERROR) << "Error in execCmdScan - cannot read from PF_ROUTE socket";
-                LOG_S(WARNING) << "SCAN_RESULTS will be returned";
-                sock.close();
-                return execCmdScanResults(pcmd);
-            }
-            rtm = (struct rt_msghdr *) buf.get();
-            if (rtm->rtm_version != RTM_VERSION)
-            {
-                LOG_S(ERROR) << "Error in execCmdScan: RTM version mismatch, expected " << RTM_VERSION << " got " << rtm->rtm_version;
-                sock.close();
-                return JSON_RESULT_ERR;
-            }
-            ifan = (struct if_announcemsghdr *) rtm;
-            i++;
-        } while ((rtm->rtm_type != RTM_IEEE80211 || ifan->ifan_what != RTM_IEEE80211_SCAN || ifname != ifan->ifan_name) && i<=IMAX);
-        if(i>IMAX)
-        {
-            LOG_S(ERROR) << "Timeout waiting for response from PF_ROUTE socket";
+        case ActiveScanResult::PROTOCOL_ERROR:
+            return JSON_RESULT_ERR;
+        case ActiveScanResult::FAILED:
+            // Most commonly a refused ioctl or a timed-out/failed PF_ROUTE
+            // read - the documented "scan request failed" case, so fall
+            // back to the previous scan results instead of JSON_RESULT_ERR.
             LOG_S(WARNING) << "SCAN_RESULTS will be returned";
-        }
+            break;
+        case ActiveScanResult::COMPLETED:
+            break;
     }
-    else
-    {
-        LOG_S(ERROR) << "ioctl error in execCmdScan - scan request refused";
-        LOG_S(WARNING) << "SCAN_RESULTS will be returned";
-        sock.close();
-        return execCmdScanResults(pcmd);
-    }
-    sock.close();
     return execCmdScanResults(pcmd);
 }
 

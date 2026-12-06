@@ -772,6 +772,8 @@ Start scan of wireless networks, return the result
 
 *NOTE: if the scan request is failed – the results of previous scan is returned (like WPA\_SCAN\_RESULTS below)*
 
+*NOTE: on an interface that is currently associated, this can make wpa\_supplicant roam to a different access point (or a different band of the same network) as a side effect. Every scan's results are reported to wpa\_supplicant regardless of who requested the scan - nmdaemon, `ifconfig <if> scan`, or wpa\_supplicant's own periodic scanning - and wpa\_supplicant re-evaluates which network to join after any of them. This is wpa\_supplicant's own roaming decision, not something nmdaemon controls or can suppress. A client that only wants an up-to-date network list without risking a roam should poll `WIFI_SCAN_RESULTS` instead, which reads the existing kernel scan cache without starting a new scan.*
+
 For example:
 
     { "SCOPE": "WIFI", "CMD": "WIFI_SCAN", "DATA": { "INTERFACE NAME": "wlan0" } }

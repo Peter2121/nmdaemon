@@ -1,5 +1,10 @@
 #include <net/if_bridgevar.h>
 #include <net/if_lagg.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/route.h>
+#include <net80211/ieee80211_ioctl.h>
+#include <net80211/ieee80211_freebsd.h>
 #include "tool.h"
 #include "addressgroup.h"
 #include "mediadesc.h"
@@ -1060,6 +1065,83 @@ MediaStatus Tool::getMediaStatus(std::string ifname)
         }
     }
     return status;
+}
+
+// D10/D9: moved out of NmWorkerIeee80211::execCmdScan() so it can also be
+// called from NmWorkerWpa::wpaConnectCmd() before DISCONNECT/REASSOCIATE, to
+// guarantee the kernel scan cache wpa_supplicant's own re-scan logic falls
+// back to (via driver_bsd's SCAN_CHECK) is actually fresh, not up to 60s old.
+ActiveScanResult Tool::runActiveScanAndWait(const std::string& ifname)
+{
+    struct ieee80211_scan_req sr;
+    struct ieee80211req ireq;
+    int i=0;
+    const int IMAX=200;
+    const short READ_TIMEOUT=5;
+    const short BUFSIZE = 2048;
+    struct if_announcemsghdr *ifan;
+    struct rt_msghdr *rtm;
+    struct timeval tv;
+    tv.tv_sec = READ_TIMEOUT;
+    tv.tv_usec = 0;
+
+    std::unique_ptr<char[]> buf = std::make_unique<char[]>(BUFSIZE);
+    sockpp::socket sock = sockpp::socket::create(PF_ROUTE, SOCK_RAW);
+    // TODO: use sockpp method of setting the options
+    setsockopt(sock.handle(), SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
+    setsockopt(sock.handle(), SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
+
+    memset(buf.get(), 0, BUFSIZE);
+    memset(&ireq, 0, sizeof(ireq));
+    strlcpy(ireq.i_name, ifname.c_str(), sizeof(ireq.i_name));
+    ireq.i_type = IEEE80211_IOC_SCAN_REQ;
+
+    memset(&sr, 0, sizeof(sr));
+    sr.sr_flags = IEEE80211_IOC_SCAN_ACTIVE
+            | IEEE80211_IOC_SCAN_NOPICK
+            | IEEE80211_IOC_SCAN_ONCE;
+    sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
+    sr.sr_nssid = 0;
+
+    ireq.i_data = &sr;
+    ireq.i_len = sizeof(sr);
+
+    if (ioctl(sock.handle(), SIOCS80211, &ireq) != 0)
+    {
+        LOG_S(ERROR) << "ioctl error in runActiveScanAndWait - scan request refused for " << ifname;
+        sock.close();
+        return ActiveScanResult::FAILED;
+    }
+
+    do {
+        if (read(sock.handle(), buf.get(), BUFSIZE) < 0)
+        {
+            // Most commonly the 5s SO_RCVTIMEO (READ_TIMEOUT) firing because
+            // no scan-done message arrived in time.
+            LOG_S(ERROR) << "Error in runActiveScanAndWait - cannot read from PF_ROUTE socket";
+            sock.close();
+            return ActiveScanResult::FAILED;
+        }
+        rtm = (struct rt_msghdr *) buf.get();
+        if (rtm->rtm_version != RTM_VERSION)
+        {
+            LOG_S(ERROR) << "Error in runActiveScanAndWait: RTM version mismatch, expected " << RTM_VERSION << " got " << rtm->rtm_version;
+            sock.close();
+            return ActiveScanResult::PROTOCOL_ERROR;
+        }
+        ifan = (struct if_announcemsghdr *) rtm;
+        i++;
+    } while ((rtm->rtm_type != RTM_IEEE80211 || ifan->ifan_what != RTM_IEEE80211_SCAN || ifname != ifan->ifan_name) && i<=IMAX);
+
+    sock.close();
+
+    if(i>IMAX)
+    {
+        LOG_S(ERROR) << "Timeout waiting for scan-done response from PF_ROUTE socket for " << ifname;
+        return ActiveScanResult::FAILED;
+    }
+
+    return ActiveScanResult::COMPLETED;
 }
 
 std::string Tool::getMediaDesc(std::string ifname)

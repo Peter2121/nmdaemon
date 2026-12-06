@@ -31,6 +31,7 @@
 #include "nmjsonconst.h"
 #include "mediastatus.h"
 #include "jailparam.h"
+#include "activescanresult.h"
 //#include "mediadesc.h"
 
 using json = nlohmann::json;
@@ -95,6 +96,12 @@ public:
     static bool termDHCPClient(std::string, short sig=SIGTERM);
     static int getDHCPClientPid(std::string);
     static MediaStatus getMediaStatus(std::string);
+    // D10: a real, uncached active scan, waited for via PF_ROUTE's
+    // RTM_IEEE80211/RTM_IEEE80211_SCAN "done" event - shared by WIFI_SCAN
+    // (NmWorkerIeee80211::execCmdScan) and WPA_CONNECT's pre-scan
+    // (NmWorkerWpa::wpaConnectCmd), so both see a guaranteed-fresh kernel
+    // scan cache instead of one that may be up to 60s stale.
+    static ActiveScanResult runActiveScanAndWait(const std::string& ifname);
     static std::string getMediaDesc(std::string);
     static std::string getIfDriverName(const std::string&); // original driver-assigned name (e.g. "igb0"), survives interface rename
     static std::string getIfDescription(const std::string&);

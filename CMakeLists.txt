@@ -103,6 +103,7 @@ set(SOURCES
     )
 
 set(HEADERS
+    src/activescanresult.h
     src/addressbase.h
     src/addressgroup.h
     src/addressip4.h
