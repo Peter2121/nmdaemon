@@ -14,6 +14,10 @@ const std::string JSON_PARAM_SUCC = "SUCCESS";
 const std::string JSON_PARAM_ERR = "ERROR";
 const std::string JSON_PARAM_NOTFOUND = "NOT FOUND";
 const std::string JSON_PARAM_BUSY = "BUSY";
+// D16a: WPA_CONNECT is still in progress (wpa_supplicant keeps retrying an
+// enabled network indefinitely rather than actually failing) - not SUCCESS,
+// but not an error either.
+const std::string JSON_PARAM_CONNECTING = "CONNECTING";
 const std::string JSON_PARAM_EXISTS = "EXISTS";
 const std::string JSON_PARAM_MEMBERS = "MEMBERS";
 const std::string JSON_PARAM_DHCP = "DHCP";

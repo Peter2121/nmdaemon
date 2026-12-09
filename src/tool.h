@@ -101,7 +101,8 @@ public:
     // (NmWorkerIeee80211::execCmdScan) and WPA_CONNECT's pre-scan
     // (NmWorkerWpa::wpaConnectCmd), so both see a guaranteed-fresh kernel
     // scan cache instead of one that may be up to 60s stale.
-    static ActiveScanResult runActiveScanAndWait(const std::string& ifname);
+    // flush=true (D17 recovery): IEEE80211_IOC_SCAN_FLUSH, see tool.cpp.
+    static ActiveScanResult runActiveScanAndWait(const std::string& ifname, bool flush = false);
     static std::string getMediaDesc(std::string);
     static std::string getIfDriverName(const std::string&); // original driver-assigned name (e.g. "igb0"), survives interface rename
     static std::string getIfDescription(const std::string&);

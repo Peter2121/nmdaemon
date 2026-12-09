@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <string_view>
 #include <thread>
+#include <atomic>
 //#define LOGURU_WITH_STREAMS 1
 #include "loguru/loguru.hpp"
 //#define LIBASYNC_STATIC
@@ -31,7 +32,11 @@ protected:
 
 public:
     WpaCommunicationException(std::string info) : Info(info) {}
-    const char *what()
+    // D13 fix: this used to not be "const noexcept", so it didn't actually
+    // override std::exception::what() - a caller holding a std::exception&
+    // (e.g. the dispatcher's generic catch) got the base class's generic
+    // "std::exception" instead of Info, hiding the real error in the log.
+    const char *what() const noexcept override
     {
         return Info.c_str();
     }
@@ -87,6 +92,10 @@ protected:
     static inline const std::string COMMAND_ENABLE = "ENABLE_NETWORK";
     static inline const std::string COMMAND_DISABLE = "DISABLE_NETWORK";
     static inline const std::string COMMAND_SET_BSSID = "BSSID";
+    // D17 fix (Option A): clears wpa_supplicant's own temporarily-ignored-BSSID
+    // list, so a recovery REASSOCIATE isn't rejected again because the BSSID
+    // the first failed attempt just ignored is still on it.
+    static inline const std::string COMMAND_BSSID_IGNORE_CLEAR = "BSSID_IGNORE clear";
     static inline const std::string RESULT_CONNECTED = "CTRL-EVENT-CONNECTED";
     static inline const std::string RESULT_NOT_FOUND = "CTRL-EVENT-NETWORK-NOT-FOUND";
     static inline const std::string RESULT_TEMP_DISABLED = "CTRL-EVENT-SSID-TEMP-DISABLED";
@@ -124,6 +133,14 @@ protected:
     const std::string defSsaDir = "/var/run/wpa_supplicant/";
     std::string cliSockAddr;
     std::string srvSockAddrDir;
+    // D13 fix: client socket path suffixes used to come from
+    // Tool::getRandomInt(), backed by a single, non-thread-safe
+    // std::mt19937 - concurrent calls (one per network, from
+    // getSuppParamsAsync()'s async tasks) raced on it, so two tasks could
+    // draw the same suffix and the second bind() failed with "Address
+    // already in use". A per-process atomic counter guarantees a distinct
+    // suffix on every call, concurrent or not.
+    static std::atomic<unsigned long> sockSuffixCounter;
 
     // Single-slot cache of the last WPA_LIST_ASYNC result, consumed by
     // WPA_LIST_RESULTS. Only ever accessed while worker_access is held (by a
@@ -158,7 +175,7 @@ protected:
     json resetWpaStatus(std::string);
     void getSuppParams(std::string, json&);
     void getSuppParamsAsync(std::string, json&);
-    std::vector<std::tuple<std::string, std::string>> GetWpaNetworkParams(std::string, int, int);
+    std::vector<std::tuple<std::string, std::string>> GetWpaNetworkParams(std::string, int);
     bool enableNetwork(std::string, int);
     std::string searchLineInBuf(const std::string, bool, bool exact = false);
     int getNetId(std::string, std::string, std::string);

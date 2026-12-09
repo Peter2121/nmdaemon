@@ -1,3 +1,4 @@
+#include <chrono>
 #include <net/if_bridgevar.h>
 #include <net/if_lagg.h>
 #include <sys/ioctl.h>
@@ -1071,8 +1072,19 @@ MediaStatus Tool::getMediaStatus(std::string ifname)
 // called from NmWorkerWpa::wpaConnectCmd() before DISCONNECT/REASSOCIATE, to
 // guarantee the kernel scan cache wpa_supplicant's own re-scan logic falls
 // back to (via driver_bsd's SCAN_CHECK) is actually fresh, not up to 60s old.
-ActiveScanResult Tool::runActiveScanAndWait(const std::string& ifname)
+// flush (D17 recovery): adds IEEE80211_IOC_SCAN_FLUSH. A scan requested while
+// the vap is in INIT (e.g. right after a deauth) is only stored, and the
+// INIT -> SCAN transition always runs it through ieee80211_check_scan()
+// (sys/net80211/ieee80211_sta.c, IEEE80211_FEXT_SCANREQ). If the last scan
+// ended less than iv_scanvalid (60 s) ago, the cache counts as "hot" and with
+// NOPICK the scan ends at once without scanning - even though entering INIT
+// has just emptied the cache. The hot-cache shortcut is skipped with
+// IEEE80211_SCAN_FLUSH (ieee80211_scan_sw.c, ieee80211_swscan_check_scan()),
+// so the scan is real. Only for callers that know the cache is empty anyway:
+// flushing a filled cache would drop entries wpa_supplicant may be using.
+ActiveScanResult Tool::runActiveScanAndWait(const std::string& ifname, bool flush)
 {
+    const auto scan_start = std::chrono::steady_clock::now();
     struct ieee80211_scan_req sr;
     struct ieee80211req ireq;
     int i=0;
@@ -1100,11 +1112,47 @@ ActiveScanResult Tool::runActiveScanAndWait(const std::string& ifname)
     sr.sr_flags = IEEE80211_IOC_SCAN_ACTIVE
             | IEEE80211_IOC_SCAN_NOPICK
             | IEEE80211_IOC_SCAN_ONCE;
+    if(flush)
+        sr.sr_flags |= IEEE80211_IOC_SCAN_FLUSH;
     sr.sr_duration = IEEE80211_IOC_SCAN_FOREVER;
-    sr.sr_nssid = 0;
+    // D14 fix: with a scan-offload driver (iwlwifi via LinuxKPI), n_ssids==0
+    // is treated as cfg80211's "forced passive" convention, not "broadcast
+    // probe every SSID" the way native net80211 drivers treat it - a passive
+    // scan only finds an AP if it happens to beacon while the radio is
+    // listening on its channel, missing it a meaningful fraction of the
+    // time. One zero-length (wildcard) SSID requests an active broadcast
+    // probe instead, same as wpa_supplicant's own scans already do.
+    sr.sr_nssid = 1;
+    sr.sr_ssid[0].len = 0;
 
     ireq.i_data = &sr;
     ireq.i_len = sizeof(sr);
+
+    // D15: wpa_supplicant's driver_bsd writes the media word back on every scan
+    // and association; while associated, net80211 reports the active media
+    // (e.g. "MCS mode 11ng") as the current one, so the desired mode gets fixed
+    // to the current band and net80211 scans only that band. Resetting it to
+    // autoselect only changes vap->iv_des_mode (no reassociation). Best-effort
+    // and silent: this only matters for native net80211 drivers (iwx, iwm,
+    // ...) - scan-offload drivers like iwlwifi via LinuxKPI ignore the
+    // kernel's channel list entirely, so this is a harmless no-op there.
+    {
+        struct ifmediareq ifmr;
+        memset(&ifmr, 0, sizeof(ifmr));
+        strlcpy(ifmr.ifm_name, ifname.c_str(), sizeof(ifmr.ifm_name));
+        if (ioctl(sock.handle(), SIOCGIFMEDIA, &ifmr) == 0
+            && IFM_TYPE(ifmr.ifm_current) == IFM_IEEE80211
+            && (ifmr.ifm_current & IFM_OMASK) == 0                 // station mode only
+            && (IFM_SUBTYPE(ifmr.ifm_current) != IFM_AUTO || IFM_MODE(ifmr.ifm_current) != IFM_AUTO))
+        {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            strlcpy(ifr.ifr_name, ifname.c_str(), sizeof(ifr.ifr_name));
+            ifr.ifr_media = IFM_IEEE80211 | IFM_AUTO;              // = "ifconfig wlan0 media autoselect"
+            if (ioctl(sock.handle(), SIOCSIFMEDIA, &ifr) != 0)
+                LOG_S(WARNING) << "runActiveScanAndWait: cannot reset media to autoselect on " << ifname << ": " << strerror(errno);
+        }
+    }
 
     if (ioctl(sock.handle(), SIOCS80211, &ireq) != 0)
     {
@@ -1141,6 +1189,10 @@ ActiveScanResult Tool::runActiveScanAndWait(const std::string& ifname)
         return ActiveScanResult::FAILED;
     }
 
+    // D16b/D17: a real scan of all channels takes about 1 s or more; a
+    // scan-done after a few ms means net80211 answered from its cache
+    LOG_S(INFO) << "runActiveScanAndWait: scan of " << ifname << (flush ? " (flush)" : "")
+                << " done after " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count() << " ms";
     return ActiveScanResult::COMPLETED;
 }
 

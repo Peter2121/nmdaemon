@@ -1,14 +1,16 @@
 #include "nmworkerwpa.h"
 
+std::atomic<unsigned long> NmWorkerWpa::sockSuffixCounter{0};
+
 NmWorkerWpa::NmWorkerWpa() :
-    cliSockAddr(csaPrefix+std::to_string(Tool::getRandomInt())),
+    cliSockAddr(GetRandomSockCliAddr()),
     srvSockAddrDir(defSsaDir)
 {
     buf = new char[BUF_LEN]();
 }
 
 NmWorkerWpa::NmWorkerWpa(std::string ssad) :
-    cliSockAddr(csaPrefix+std::to_string(Tool::getRandomInt())),
+    cliSockAddr(GetRandomSockCliAddr()),
     srvSockAddrDir()
 {
     buf = new char[BUF_LEN]();
@@ -118,7 +120,9 @@ bool NmWorkerWpa::isValidCmd(NmCommandData* pcmd)
 
 std::string NmWorkerWpa::GetRandomSockCliAddr()
 {
-    return csaPrefix+std::to_string(Tool::getRandomInt());
+    // D13 fix: a per-process atomic counter instead of Tool::getRandomInt()
+    // - see sockSuffixCounter's own comment in nmworkerwpa.h.
+    return csaPrefix + std::to_string(getpid()) + "." + std::to_string(++sockSuffixCounter);
 }
 
 bool NmWorkerWpa::isValidWpaIf(std::string ifn)
@@ -359,7 +363,7 @@ void NmWorkerWpa::getSuppParamsAsync(std::string ifname, json& ret_list)
         }
         if(id_network<0)
             continue;
-        tasks.push_back( async::spawn([=]() { return GetWpaNetworkParams(ifname, Tool::getRandomInt(), id_network); }) );
+        tasks.push_back( async::spawn([=]() { return GetWpaNetworkParams(ifname, id_network); }) );
         /*
         for (auto param_name : SuppParamNames)
         {
@@ -377,7 +381,20 @@ void NmWorkerWpa::getSuppParamsAsync(std::string ifname, json& ret_list)
     }
     for(auto &rt : result)  // Every rt.get() is params for one network
     {
-        auto res = rt.get();
+        std::vector<std::tuple<std::string, std::string>> res;
+        try
+        {
+            // D13 fix: rt.get() rethrows that one task's exception here -
+            // without this, a single network whose parameters couldn't be
+            // read (e.g. a bind() collision) used to fail the entire
+            // WPA_LIST DETAILS request instead of just missing its details.
+            res = rt.get();
+        }
+        catch (std::exception& e)
+        {
+            LOG_S(WARNING) << "getSuppParamsAsync: one network's parameters could not be read, skipping it: " << e.what();
+            continue;
+        }
         str_id = "";
         for(auto &p : res)  // Find network id
         {
@@ -416,9 +433,15 @@ void NmWorkerWpa::getSuppParamsAsync(std::string ifname, json& ret_list)
     }
 }
 
-std::vector<std::tuple<std::string, std::string>> NmWorkerWpa::GetWpaNetworkParams(std::string ifname, int rnd_suffix, int net_id)
+std::vector<std::tuple<std::string, std::string>> NmWorkerWpa::GetWpaNetworkParams(std::string ifname, int net_id)
 {
-    std::string cliSockAddr = csaPrefix + std::to_string(rnd_suffix);
+    // D13 fix: one unique path, computed once, used for bind/log/unlink
+    // alike. This used to build the logged/unlinked path from a value
+    // different from the one actually passed to bind() (see
+    // GetRandomSockCliAddr() and sockSuffixCounter's own comments), so the
+    // real socket file was silently leaked in /var/run and unlink() always
+    // removed a path that was never created.
+    const std::string cliSockAddr = GetRandomSockCliAddr();
     std::string srvSockAddrDir = defSsaDir;
     char buf[BUF_LEN];
     sockpp::unix_dgram_socket sock;
@@ -427,19 +450,27 @@ std::vector<std::tuple<std::string, std::string>> NmWorkerWpa::GetWpaNetworkPara
     std::string strCmd = "";
     std::vector<std::tuple<std::string, std::string>> net_params;
 
-    if (!sock.bind(sockpp::unix_address(GetRandomSockCliAddr())))
+    if (!sock.bind(sockpp::unix_address(cliSockAddr)))
     {
         std::string error = "GetWpaNetworkParams cannot connect to client socket " + cliSockAddr + " : " + sock.last_error_str();
         LOG_S(ERROR) << error;
         throw WpaCommunicationException(error);
     }
 
+    // D13 fix: RAII guard - unlinks cliSockAddr on every exit from here on
+    // (normal return or exception alike), now that bind() has actually
+    // created it.
+    struct SockFileGuard
+    {
+        const std::string& path;
+        ~SockFileGuard() { unlink(path.c_str()); }
+    } sockFileGuard{cliSockAddr};
+
     if (!sock.connect(sockpp::unix_address(srv_sock)))
     {
         std::string error = "GetWpaNetworkParams cannot connect to server socket " + srv_sock + " : " + sock.last_error_str();
         LOG_S(ERROR) << error;
         sock.close();
-        unlink(cliSockAddr.c_str());
         throw WpaCommunicationException(error);
     }
 
@@ -481,7 +512,6 @@ std::vector<std::tuple<std::string, std::string>> NmWorkerWpa::GetWpaNetworkPara
         net_params.push_back(std::make_tuple(param_name, param_value));
     }
     sock.close();
-    unlink(cliSockAddr.c_str());
 
     if(net_params.size()>0)
     {
@@ -856,27 +886,16 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
         return JSON_RESULT_ERR;
     }
 
-    if(!wpaCtrlCmd(COMMAND_DISCONNECT, ifname))
-    {
-        LOG_S(ERROR) << "wpaConnectCmd cannot disconnect current newrork";
-        return JSON_RESULT_ERR;
-    }
-
-    if(!(strncmp(buf, "OK", 2)==0) )
-    {
-        LOG_S(ERROR) << "wpaConnectCmd received bad status trying to disconnect current newrork: " << buf;
-        return JSON_RESULT_ERR;
-    }
-
-    // D10 fix: wpa_supplicant's own re-scan during REASSOCIATE can be
-    // answered straight from net80211's kernel scan cache (driver_bsd adds
-    // IEEE80211_IOC_SCAN_CHECK whenever the SCAN command carries SSIDs,
-    // which it always does here), and that cache can be up to 60s stale -
-    // long enough to miss the very network being connected to. Run a real,
-    // uncached active scan first so wpa_supplicant's cache is guaranteed
-    // fresh. Best-effort: any outcome other than a clean completion is
-    // logged and otherwise ignored, not a gate on the connect attempt
-    // itself.
+    // D16b fix: this used to run after DISCONNECT, but DISCONNECT moves the
+    // vap to net80211's INIT state, which (a) flushes the kernel scan cache
+    // outright and (b) makes a scan request merely stash its parameters and
+    // asynchronously request the SCAN state rather than actually scan - so
+    // the scan used to "complete" in under a millisecond without ever
+    // really running, providing no benefit. Running it here, while still
+    // associated to the old network, means it actually executes and also
+    // refreshes wpa_supplicant's own BSS table before REASSOCIATE.
+    // Best-effort: any outcome other than a clean completion is logged and
+    // otherwise ignored, not a gate on the connect attempt itself.
     switch(Tool::runActiveScanAndWait(ifname))
     {
         case ActiveScanResult::COMPLETED:
@@ -887,11 +906,143 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
             break;
     }
 
-    if(!wpaCtrlCmd(COMMAND_REASSOCIATE, "Associated with", ifname))
+    // D17 fix: no DISCONNECT before REASSOCIATE any more. DISCONNECT moved
+    // the vap to net80211's INIT state, which flushes the kernel scan cache
+    // (ieee80211_proto.c, ieee80211_scan_flush() on entering INIT). But an
+    // MLME associate only works for a BSS that is in that cache
+    // (setmlme_assoc_sta(), ieee80211_ioctl.c: ENOENT otherwise), while
+    // wpa_supplicant picks the BSS from its own, still filled BSS table - so
+    // its first association attempt always failed ("Association request to
+    // the driver failed"), the BSSID went on its ignore list, and it often
+    // ended up on another network.
+    // REASSOCIATE alone is enough: with reassociate set, wpa_supplicant scans
+    // (answered from the cache the scan above just filled), picks the
+    // highest-priority network (the requested one, MAX_PRIORITY above) and
+    // associates even while connected (wpa_supplicant_connect(), events.c).
+    // wpas_start_assoc_cb() doesn't deauthenticate first, and net80211 joins
+    // the new BSS from RUN without going through INIT, so the cache stays
+    // filled. If the requested network isn't found, wpa_supplicant stays on
+    // (or reassociates to) the current one - reported as NETID MISMATCH below.
+
+    // D16a fix: this used to be wpaCtrlCmd(COMMAND_REASSOCIATE, "Associated
+    // with", ifname), which gave up after a fixed ~30s with a bare ERROR -
+    // even though an enabled network is never really abandoned by
+    // wpa_supplicant, which keeps retrying every ~5s indefinitely. This
+    // waits longer (comfortably under pc-networkmanager's own 90s
+    // WPA_CONNECT read timeout), drains every pending event each iteration
+    // instead of at most one (a slow drain here is what caused
+    // wpa_supplicant's own "Detach monitor that cannot receive messages" in
+    // the incident that prompted this fix), and classifies a genuine
+    // failure (wrong key, driver rejection) the moment it's seen instead of
+    // only after the full wait expires.
+    bool reassociated = false;
+    try
     {
-        LOG_S(WARNING) << "wpaConnectCmd did not receive CTRL-EVENT-CONNECTED, trying to connect";
+        WpaSocket reassocSock(cliSockAddr, srv_sock);
+        if(reassocSock.sockSend(COMMAND_ATTACH) != ssize_t(COMMAND_ATTACH.length()))
+        {
+            LOG_S(ERROR) << "wpaConnectCmd cannot attach before " << COMMAND_REASSOCIATE << ": " << reassocSock.sockLastError();
+            return JSON_RESULT_ERR;
+        }
+        if(reassocSock.sockSend(COMMAND_REASSOCIATE) != ssize_t(COMMAND_REASSOCIATE.length()))
+        {
+            LOG_S(ERROR) << "wpaConnectCmd cannot send " << COMMAND_REASSOCIATE << ": " << reassocSock.sockLastError();
+            return JSON_RESULT_ERR;
+        }
+
+        const int REASSOC_WAIT_CYCLES = 150; // ~45s at WAIT_TIME (300ms), under pc-networkmanager's 90s WPA_CONNECT read timeout
+        bool recoveryAttempted = false;
+        for(int w=0; w<=REASSOC_WAIT_CYCLES && !reassociated; w++)
+        {
+            int res;
+            do
+            {
+                memset(buf, 0, BUF_LEN*sizeof(char));
+                res = reassocSock.sockReceiveDontwait(buf, BUF_LEN);
+                if(res>0)
+                {
+                    LOG_S(INFO) << "wpaConnectCmd received data: " << buf;
+                    if ( (res>(int)RESULT_CONNECTED.length()) && (buf[0]=='<') && (strstr(buf, RESULT_CONNECTED.c_str())!=nullptr) )
+                    {
+                        reassociated = true;
+                    }
+                    else if ( (res>(int)RESULT_HANDSHAKE_FAILED.length()) && (buf[0]=='<') && (strstr(buf, RESULT_HANDSHAKE_FAILED.c_str())!=nullptr) )
+                    {
+                        return JSON_RESULT_AUTH_FAILED;
+                    }
+                    else if ( (res>(int)RESULT_TEMP_DISABLED.length()) && (buf[0]=='<') && (strstr(buf, RESULT_TEMP_DISABLED.c_str())!=nullptr)
+                              && (strstr(buf, ("id="+netid).c_str())!=nullptr) && (strstr(buf, RESULT_WRONG_KEY.c_str())!=nullptr) )
+                    {
+                        return JSON_RESULT_AUTH_FAILED;
+                    }
+                    else if ( !recoveryAttempted && (res>(int)RESULT_DRIVER_REQUEST_FAILED.length()) && (buf[0]=='<') && (strstr(buf, RESULT_DRIVER_REQUEST_FAILED.c_str())!=nullptr) )
+                    {
+                        // D17 fix (Option A): "Association request to the
+                        // driver failed" here means the MLME associate ioctl
+                        // got ENOENT - REASSOCIATE's own prior deauth moved
+                        // the vap through net80211's INIT state, which
+                        // flushes the kernel's scan cache, so the BSS
+                        // wpa_supplicant wants (still in its own BSS table)
+                        // is no longer in the kernel's view. Recovery,
+                        // attempted once per WPA_CONNECT: rescan to refill
+                        // the cache, clear the ignore list this failed
+                        // attempt just populated (or REASSOCIATE will be
+                        // rejected again for the same BSSID), and ask again.
+                        // Sent over the same attached socket as ATTACH/
+                        // REASSOCIATE above, not via wpaCtrlCmd(), because
+                        // that would bind a second socket to the same
+                        // cliSockAddr this one is still using. If this also
+                        // fails, fall through to the ordinary "keep waiting"
+                        // handling below rather than retrying again - this
+                        // can recur (D17's own live test saw the ignore
+                        // timeout escalate to 60s on a second failure), and
+                        // an unbounded retry here risks outrunning the wait
+                        // window instead of just reporting CONNECTING.
+                        recoveryAttempted = true;
+                        LOG_S(INFO) << "wpaConnectCmd: driver rejected the association attempt for " << ifname << ", attempting recovery (rescan + clear ignore list + " << COMMAND_REASSOCIATE << ")";
+                        // flush=true: the vap is in INIT here (wpa_supplicant's
+                        // own deauth emptied the cache), and without
+                        // IEEE80211_IOC_SCAN_FLUSH net80211 answers this scan
+                        // from that empty "hot" cache instead of scanning
+                        // (seen live 2026-12-09 20:28:42) - see
+                        // Tool::runActiveScanAndWait().
+                        switch(Tool::runActiveScanAndWait(ifname, true))
+                        {
+                            case ActiveScanResult::COMPLETED:
+                                break;
+                            case ActiveScanResult::PROTOCOL_ERROR:
+                            case ActiveScanResult::FAILED:
+                                LOG_S(WARNING) << "wpaConnectCmd: recovery scan did not complete cleanly for " << ifname << ", continuing anyway";
+                                break;
+                        }
+                        if(reassocSock.sockSend(COMMAND_BSSID_IGNORE_CLEAR) != ssize_t(COMMAND_BSSID_IGNORE_CLEAR.length()))
+                            LOG_S(WARNING) << "wpaConnectCmd: could not send " << COMMAND_BSSID_IGNORE_CLEAR << " for " << ifname << " during recovery: " << reassocSock.sockLastError();
+                        if(reassocSock.sockSend(COMMAND_REASSOCIATE) != ssize_t(COMMAND_REASSOCIATE.length()))
+                            LOG_S(WARNING) << "wpaConnectCmd: could not resend " << COMMAND_REASSOCIATE << " for " << ifname << " during recovery: " << reassocSock.sockLastError();
+                    }
+                    // Anything else - including CTRL-EVENT-NETWORK-NOT-FOUND
+                    // and a "driver failed" event once recovery has already
+                    // been attempted - is expected while wpa_supplicant keeps
+                    // retrying and isn't a failure by itself. Confirmed live
+                    // (before this fix): a "driver failed" event here was
+                    // followed by ~46s of wpa_supplicant on its own retrying
+                    // before falling back to a different network - treating
+                    // it as an immediate hard failure (as wpaSelectCmd does
+                    // for a one-shot SELECT_NETWORK) would be wrong for
+                    // WPA_CONNECT's keep-trying model.
+                }
+            } while(res>0);
+            if(!reassociated)
+                std::this_thread::sleep_for(WAIT_TIME);
+        }
+    }
+    catch (std::exception& e)
+    {
+        LOG_S(ERROR) << "wpaConnectCmd cannot create WPA socket: " << cliSockAddr << " / " << srv_sock;
         return JSON_RESULT_ERR;
     }
+    if(!reassociated)
+        LOG_S(WARNING) << "wpaConnectCmd did not receive CTRL-EVENT-CONNECTED for " << ifname << " within the wait window, checking status anyway";
 
     if(!wpaCtrlCmd(COMMAND_STATUS, ifname))
     {
@@ -900,79 +1051,82 @@ json NmWorkerWpa::wpaConnectCmd(std::string ifname, int id)
     }
 
     str_found = searchLineInBuf("id="+netid, true, true);
-    if(str_found.empty())
-        str_result = JSON_PARAM_ERR;
-    else
-    {
-        // TODO: check if netid is EXACTLY the same in str_found (searchLineInBuf searches for substring)
-        idFound = true;
-    }
+    idFound = !str_found.empty();
     str_found = searchLineInBuf(RESULT_COMPLETED, true);
-    if( !str_found.empty() && idFound )
+    bool completed = !str_found.empty();
+
+    if(completed && idFound)
+    {
+        return getJsonFromBufLines(JSON_PARAM_SUCC);
+    }
+    if(!completed)
+    {
+        // D16a fix: genuinely still in progress - wpa_supplicant keeps
+        // retrying an enabled network indefinitely rather than actually
+        // failing, so this isn't a connection failure, and the disruptive
+        // interface down/up workaround below (D11's territory, untouched
+        // here) would be both pointless and intrusive. Tell the client to
+        // keep waiting/polling instead of treating it as an error.
+        return getJsonFromBufLines(JSON_PARAM_CONNECTING);
+    }
+
+    str_result = JSON_PARAM_ERR;
+//************ Workaround for badly working drivers - reset interface status (ifconfig wlan0 down ; ifconfig wlan0 up)
+    int curflags = Tool::getIfFlags(ifname);
+    int oldflags = 0;
+    int cmdflag=IFF_UP;
+    if(curflags==0)
+    {
+        return JSON_RESULT_ERR;
+    }
+    oldflags = curflags;
+    curflags &= ~cmdflag;
+    if(!Tool::setIfFlags(ifname, curflags))
+    {
+        return JSON_RESULT_ERR;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_TIME));
+    if(!Tool::setIfFlags(ifname, oldflags))
+    {
+        return JSON_RESULT_ERR;
+    }
+    status_found = false;
+    for(int i=0; i<WAIT_CYCLES; i++)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_TIME));
+        if(!wpaCtrlCmd(COMMAND_STATUS, ifname))
+        {
+            LOG_S(ERROR) << "wpaConnectCmd got error sending " << COMMAND_STATUS;
+            return JSON_RESULT_ERR;
+        }
+        str_found = searchLineInBuf(RESULT_COMPLETED, true);
+        if( !str_found.empty() )
+        {
+            status_found = true;
+            break;
+        }
+    }
+    // D4c: never got back to wpa_state=COMPLETED even after the
+    // driver-reset workaround - a real connection failure (wrong PSK,
+    // AP out of range, driver/timeout issue), not an id mismatch.
+    if(!status_found)
+        return getJsonFromBufLines(JSON_DATA_ERR_TIMEOUT);
+
+    str_found = searchLineInBuf("id="+netid, true, true);
+    if(str_found.empty())
+    {
+        // D4c: wpa_state did reach COMPLETED, just not for the
+        // requested network id - most commonly wpa_supplicant falling
+        // back to the previously-connected network because the
+        // requested one failed or is unreachable. Tell the client that
+        // explicitly instead of a bare ERROR, which used to be (and
+        // still can be, for genuinely unrelated reasons) read as "wrong
+        // password".
+        str_result = JSON_DATA_ERR_NETID_MISMATCH;
+    }
+    else
     {
         str_result = JSON_PARAM_SUCC;
-        return getJsonFromBufLines(str_result);
-    }
-    else
-    {
-        str_result = JSON_PARAM_ERR;
-//************ Workaround for badly working drivers - reset interface status (ifconfig wlan0 down ; ifconfig wlan0 up)
-        int curflags = Tool::getIfFlags(ifname);
-        int oldflags = 0;
-        int cmdflag=IFF_UP;
-        if(curflags==0)
-        {
-            return JSON_RESULT_ERR;
-        }
-        oldflags = curflags;
-        curflags &= ~cmdflag;
-        if(!Tool::setIfFlags(ifname, curflags))
-        {
-            return JSON_RESULT_ERR;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_TIME));
-        if(!Tool::setIfFlags(ifname, oldflags))
-        {
-            return JSON_RESULT_ERR;
-        }
-        status_found = false;
-        for(int i=0; i<WAIT_CYCLES; i++)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(WAIT_TIME));
-            if(!wpaCtrlCmd(COMMAND_STATUS, ifname))
-            {
-                LOG_S(ERROR) << "wpaConnectCmd got error sending " << COMMAND_STATUS;
-                return JSON_RESULT_ERR;
-            }
-            str_found = searchLineInBuf(RESULT_COMPLETED, true);
-            if( !str_found.empty() )
-            {
-                status_found = true;
-                break;
-            }
-        }
-        // D4c: never got back to wpa_state=COMPLETED even after the
-        // driver-reset workaround - a real connection failure (wrong PSK,
-        // AP out of range, driver/timeout issue), not an id mismatch.
-        if(!status_found)
-            return getJsonFromBufLines(JSON_DATA_ERR_TIMEOUT);
-
-        str_found = searchLineInBuf("id="+netid, true, true);
-        if(str_found.empty())
-        {
-            // D4c: wpa_state did reach COMPLETED, just not for the
-            // requested network id - most commonly wpa_supplicant falling
-            // back to the previously-connected network because the
-            // requested one failed or is unreachable. Tell the client that
-            // explicitly instead of a bare ERROR, which used to be (and
-            // still can be, for genuinely unrelated reasons) read as "wrong
-            // password".
-            str_result = JSON_DATA_ERR_NETID_MISMATCH;
-        }
-        else
-        {
-            str_result = JSON_PARAM_SUCC;
-        }
     }
     return getJsonFromBufLines(str_result);
 }

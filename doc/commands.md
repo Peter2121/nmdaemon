@@ -703,6 +703,8 @@ Besides `{ "RESULT": "SUCCESS" }` (with the connected network's status as `DATA`
 - `{ "RESULT": "TIMEOUT", "DATA": {...} }`: `wpa_state` never reached `COMPLETED` - most likely a wrong PSK, the network out of range, or a driver issue.
 - `{ "RESULT": "NETID MISMATCH", "DATA": {...} }`: `wpa_state` did reach `COMPLETED`, but for a different network than the one requested - most commonly wpa\_supplicant falling back to the previously-connected network because the requested one failed or became unreachable. `DATA` shows which network it actually ended up on.
 
+Before attempting the connection, this command runs the same pre-connect active scan described under `WIFI_SCAN` (including its media-mode reset on native net80211 drivers), so wpa\_supplicant sees a fresh kernel scan cache rather than one that may be up to 60s stale.
+
 ---
 
     { "SCOPE": "WPA", "CMD": "WPA_CONNECT_ASYNC", "SOCKET": "<client_socket_path>", "REQUEST": "<request_id>", "DATA": { "INTERFACE NAME": "<if_name>", "SSID": "<net_ssid>" } }
@@ -773,6 +775,8 @@ Start scan of wireless networks, return the result
 *NOTE: if the scan request is failed – the results of previous scan is returned (like WPA\_SCAN\_RESULTS below)*
 
 *NOTE: on an interface that is currently associated, this can make wpa\_supplicant roam to a different access point (or a different band of the same network) as a side effect. Every scan's results are reported to wpa\_supplicant regardless of who requested the scan - nmdaemon, `ifconfig <if> scan`, or wpa\_supplicant's own periodic scanning - and wpa\_supplicant re-evaluates which network to join after any of them. This is wpa\_supplicant's own roaming decision, not something nmdaemon controls or can suppress. A client that only wants an up-to-date network list without risking a roam should poll `WIFI_SCAN_RESULTS` instead, which reads the existing kernel scan cache without starting a new scan.*
+
+*NOTE: with a native net80211 driver (`iwx`, `iwm`, ...), once the interface has associated, the kernel's own scan channel list can get fixed to the currently-connected band (a side effect of how wpa\_supplicant writes the interface's media settings back on every scan/association). Before scanning, this command resets the desired media mode to `autoselect` (equivalent to `ifconfig <if> media autoselect`) so the scan covers every band again - this only changes which channels the *next* scan visits, not the current association, and never disconnects or reassociates the interface. The reset is temporary: wpa\_supplicant's own next scan can set a fixed mode again, so only nmdaemon-initiated scans (including `WPA_CONNECT`'s pre-connect scan) benefit from it. Scan-offload drivers (e.g. `iwlwifi` via LinuxKPI) ignore the kernel's channel list entirely, so this has no effect there.*
 
 For example:
 
